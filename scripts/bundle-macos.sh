@@ -44,6 +44,8 @@ if [ -z "$VERSION" ]; then
   echo "bundle-macos.sh: could not read the package version from Cargo.toml" >&2
   exit 1
 fi
+COPYRIGHT="$(awk -F'"' '/^\[/{sec=$0} /^copyright = /{ if (sec == "[package.metadata.bundle]") { print $2; exit } }' "$CRATE_DIR/Cargo.toml")"
+COPYRIGHT="${COPYRIGHT:-Copyright (c) Fankrits. MIT licensed.}"
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
   echo "==> cargo build --release"
@@ -101,6 +103,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<string>$MIN_MACOS</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>$COPYRIGHT</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>CFBundleDocumentTypes</key>
@@ -108,6 +112,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>Markdown</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>icon.icns</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleTypeExtensions</key>
@@ -127,6 +133,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>Plain Text</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>icon.icns</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleTypeExtensions</key>
@@ -143,6 +151,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>CSV</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>icon.icns</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleTypeExtensions</key>
@@ -159,6 +169,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>TSV</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>icon.icns</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleTypeExtensions</key>
@@ -175,6 +187,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 		<dict>
 			<key>CFBundleTypeName</key>
 			<string>JSON</string>
+			<key>CFBundleTypeIconFile</key>
+			<string>icon.icns</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>CFBundleTypeExtensions</key>

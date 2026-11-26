@@ -669,7 +669,7 @@ pub fn relaunch_on_exit() {
 }
 
 fn user_agent() -> String {
-    format!("zyplus-gpui/{}", env!("CARGO_PKG_VERSION"))
+    format!("Zyplus/{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Agent builder with the TLS backend this platform uses. ureq's `native-tls`

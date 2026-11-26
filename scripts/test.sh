@@ -218,10 +218,24 @@ data = json.load(sys.stdin)
 
 errors = []
 bid = data.get("CFBundleIdentifier")
+name = data.get("CFBundleName")
+display_name = data.get("CFBundleDisplayName")
+exe = data.get("CFBundleExecutable")
+icon_file = data.get("CFBundleIconFile")
 short_ver = data.get("CFBundleShortVersionString")
 bundle_ver = data.get("CFBundleVersion")
 if bid != "com.fankrits.zyplus-editor":
     errors.append(f"CFBundleIdentifier={bid!r}")
+if name != "Zyplus":
+    errors.append(f"CFBundleName={name!r}")
+if display_name != "Zyplus":
+    errors.append(f"CFBundleDisplayName={display_name!r}")
+if exe != "zyplus-gpui":
+    errors.append(f"CFBundleExecutable={exe!r}")
+if icon_file != "icon.icns":
+    errors.append(f"CFBundleIconFile={icon_file!r}")
+if not data.get("NSHumanReadableCopyright"):
+    errors.append("NSHumanReadableCopyright missing or empty")
 if short_ver != expected_version:
     errors.append(f"CFBundleShortVersionString={short_ver!r} != {expected_version!r}")
 if bundle_ver != expected_version:
@@ -230,6 +244,9 @@ if bundle_ver != expected_version:
 doc_types = data.get("CFBundleDocumentTypes") or []
 exts = set()
 for dt in doc_types:
+    dt_name = dt.get("CFBundleTypeName")
+    if dt.get("CFBundleTypeIconFile") != "icon.icns":
+        errors.append(f"Document type {dt_name!r} missing CFBundleTypeIconFile=icon.icns")
     for ext in dt.get("CFBundleTypeExtensions") or []:
         exts.add(ext)
 
