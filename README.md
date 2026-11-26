@@ -23,7 +23,7 @@ Built natively in Rust with [GPUI](https://crates.io/crates/gpui).
 
 ---
 
-Zyplus is a macOS-first native desktop application (`zyplus-gpui`). Linux (x86_64) and Windows (x86_64) builds are published as experimental downloads: CI builds them, runs the unit tests and checks they launch, and on Linux also runs the end-to-end suite; neither updates itself. Shortcuts use `Ctrl` instead of `⌘` there (the shortcuts sheet, `Ctrl+/`, shows the real keys).
+Zyplus is a macOS-first native desktop application (the Cargo crate and dev binary are named `zyplus-gpui` internally; packaged installers ship as Zyplus). Linux (x86_64) and Windows (x86_64) builds are published as experimental downloads: CI builds them, runs the unit tests and checks they launch, and on Linux also runs the end-to-end suite; neither updates itself. Shortcuts use `Ctrl` instead of `⌘` there (the shortcuts sheet, `Ctrl+/`, shows the real keys).
 
 ## Features
 
@@ -45,7 +45,7 @@ Zyplus is a macOS-first native desktop application (`zyplus-gpui`). Linux (x86_6
 - **No downloadable JS-bundle extensions:** There is no JavaScript engine or webview; all six extensions above are compiled natively into the binary.
 - **`.mdown` opens as plain text:** `.mdown` is declared in `Info.plist` for Finder associations, while inside the app `.md`, `.markdown`, `.mkd`, and `.txt` open as Markdown.
 - **PDF export uses system fonts:** macOS `Arial`, `Courier New`, `Arial Unicode`, `Thonburi`; Windows Arial, Courier New, Leelawadee UI / Tahoma (Thai); Linux Liberation, DejaVu, Noto and the Thai TLWG families. If no usable sans-serif font is installed, export reports an error instead of failing silently.
-- **Linux and Windows are experimental:** the release workflow attaches a Windows setup `.exe` and a Linux `.deb` / AppImage. CI builds them, runs the unit tests and checks the app launches (Linux also runs the end-to-end suite under Xvfb), but Windows has no end-to-end tests, neither has auto-update, and the macOS-only features (default-app setting, in-place update install) are missing. On Windows the app draws its own minimise / maximise / close buttons; on GNOME/Wayland it draws its own title bar, resize edges and shadow; elsewhere on Linux the window manager provides the title bar. These chrome paths are unit-tested but have not been clicked through on real Windows or GNOME/Wayland machines.
+- **Linux and Windows are experimental:** the release workflow attaches a Windows setup `.exe` and a Linux `.deb` / AppImage. CI builds them, runs the unit tests and checks the app launches (Linux also runs the end-to-end suite under Xvfb). The release workflow also installs the Windows setup silently and checks the installed name, icon, uninstall entry, PATH and context menus (`scripts/release/verify-windows-install.ps1`), and inspects the `.deb` and AppImage contents (`scripts/release/verify-linux-packages.sh`). Windows has no end-to-end tests, neither platform has auto-update, and the macOS-only features (default-app setting, in-place update install) are missing. On Windows the app draws its own minimise / maximise / close buttons; on GNOME/Wayland it draws its own title bar, resize edges and shadow; elsewhere on Linux the window manager provides the title bar. These chrome paths are unit-tested but have not been clicked through on real Windows or GNOME/Wayland machines.
 - **No block drag handle** in the rich editor.
 
 ## Install
@@ -60,7 +60,7 @@ brew trust fankrits/zyplus     # Homebrew requires this for third-party casks
 brew install --cask fankrits/zyplus/zyplus
 ```
 
-This installs `/Applications/Zyplus.app` and links the `zyplus` CLI binary (`Zyplus.app/Contents/MacOS/zyplus-gpui`). The cask definition in [`Casks/zyplus.rb`](Casks/zyplus.rb) is updated automatically on stable releases. Uninstall with `brew uninstall --cask zyplus`.
+This installs `/Applications/Zyplus.app` and links the `zyplus` CLI binary (`Zyplus.app/Contents/MacOS/zyplus-gpui`). The cask definition in [`Casks/zyplus.rb`](Casks/zyplus.rb) is updated automatically on stable releases. Uninstall with `brew uninstall --cask zyplus` (or `--zap` to also remove caches, preferences, and `~/Library/Application Support/Zyplus-session` while leaving notes in `~/Library/Application Support/Zyplus` untouched).
 
 ### Install script (macOS)
 
@@ -74,9 +74,9 @@ Downloads the latest `.dmg`, installs `/Applications/Zyplus.app`, and clears the
 
 Releases also carry installers you can run directly, with nothing to extract:
 
-- **Windows (x64):** `Zyplus_<version>_windows-x64-setup.exe`. Per-user install by default, Start menu entry, uninstaller.
-- **Debian / Ubuntu:** `Zyplus_<version>_linux-amd64.deb` (`sudo apt install ./Zyplus_<version>_linux-amd64.deb`). It pulls in Vulkan, X11/Wayland and fontconfig.
-- **Any other Linux (x86_64):** `Zyplus_<version>_linux-x86_64.AppImage` (`chmod +x` it and run).
+- **Windows (x64):** `Zyplus_<version>_windows-x64-setup.exe`. Inno Setup installer (with custom wizard images), per-user by default with an all-users option. Installs `Zyplus.exe` (embedded icon and version info via `build.rs` / `winresource`), `zyplus.ico`, Start menu entry, and uninstaller; adds the install directory to the current user's `PATH` by default on per-user installs (`addtopath` task; removed on uninstall or when unchecked on reinstall); registers file associations (`.md`, `.markdown`, `.mkd`, `.mdown`, `.txt`, `.csv`, `.tsv`, `.json`) and **Open with Zyplus** folder/background context menus; offers an optional desktop shortcut (`desktopicon`); and removes legacy `zyplus-gpui.exe` on upgrade.
+- **Debian / Ubuntu:** `Zyplus_<version>_linux-amd64.deb` (`sudo apt install ./Zyplus_<version>_linux-amd64.deb`). Installs `/usr/bin/zyplus`, `/usr/share/applications/zyplus.desktop` (desktop/Wayland app ID `zyplus`, file types plus `inode/directory`), AppStream metainfo (`/usr/share/metainfo/zyplus.metainfo.xml`), Debian copyright (`/usr/share/doc/zyplus/copyright`), and hicolor icons (16–512 px), pulls in Vulkan, X11/Wayland and fontconfig, and refreshes desktop/icon caches on install and removal.
+- **Any other Linux (x86_64):** `Zyplus_<version>_linux-x86_64.AppImage` (`chmod +x` it and run). Bundles `AppRun`, `usr/bin/zyplus`, desktop entry, AppStream metainfo, copyright, hicolor icons (16–512 px), and `.DirIcon`.
 
 CI installs and launches each of these, but they are not tested beyond that and do not update themselves. Intel Macs are not supported.
 
@@ -95,6 +95,8 @@ cargo test                               # Run Rust unit tests
 cargo build --release                    # Build target/release/zyplus-gpui
 ```
 
+Unbundled macOS debug runs (`cargo run`) show a distinct orange-badged `DEV` Dock icon (`assets/icon-dev.png`, compiled out of release builds) so a development build is easy to tell apart from an installed `Zyplus.app`.
+
 ### Bundle a macOS `.app`
 
 Run from the repository root:
@@ -104,7 +106,7 @@ Run from the repository root:
 ./scripts/bundle-macos.sh /Applications  # Or choose the output directory
 ```
 
-`scripts/bundle-macos.sh` runs `cargo build --release`, writes `Contents/Info.plist` with document types matching [`bundle/macos-document-types.plist`](bundle/macos-document-types.plist), signs the executable and bundle, and verifies with `codesign --verify --strict`.
+`scripts/bundle-macos.sh` runs `cargo build --release`, writes `Contents/Info.plist` with document types matching [`bundle/macos-document-types.plist`](bundle/macos-document-types.plist), signs the executable and bundle, and verifies with `codesign --verify --strict`. The executable inside the bundle stays `Contents/MacOS/zyplus-gpui` (`CFBundleExecutable`) so the in-app updater's bundle check stays compatible with existing installs, while macOS displays **Zyplus** via `CFBundleName` / `CFBundleDisplayName`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -119,7 +121,7 @@ An ad-hoc signed app runs on the machine that built it. LaunchServices only acce
 
 ### Command-line arguments & single instance
 
-- `zyplus-gpui <path> [<path> ...]` opens each existing file as a tab and each folder as a project in the sidebar. Relative paths resolve against the current working directory. Arguments starting with `-` (such as Finder's `-psn_…`) are ignored.
+- `zyplus <path> [<path> ...]` (or `Zyplus.exe` on Windows, or `target/{debug,release}/zyplus-gpui` when built from source) opens each existing file as a tab and each folder as a project in the sidebar. Relative paths resolve against the current working directory. Arguments starting with `-` (such as Finder's `-psn_…`) are ignored.
 - A second launch forwards its paths to the running primary instance and exits: over a Unix socket on macOS/Linux, over an authenticated loopback TCP connection on Windows (port and token live in `<app data>\Zyplus\.gpui-single-instance.port`). The running window opens them (files as tabs, folders in the sidebar) and comes to the front; a launch with no paths raises the window.
 - The single-instance socket lives at `<app data>/Zyplus/.gpui-single-instance.sock` (a dotfile so the sidebar skips it). If that path reaches the Unix `sun_path` limit (100+ bytes), it falls back to `$TMPDIR/zyplus-gpui-<user>.sock`. Stale sockets left by a crash are replaced automatically.
 - On macOS, Finder double-click and **Open With** deliver `file://` URLs through `Application::on_open_urls`.
@@ -176,6 +178,7 @@ In debug builds (`#[cfg(debug_assertions)]`), `src/test_script.rs` runs scripted
 
 ```text
 Cargo.toml / Cargo.lock        zyplus-gpui crate and bundle metadata
+build.rs                       Embeds Windows icon and version info via winresource
 src/                           Rust application source
   main.rs                      Workspace shell (sidebar, tabs, menus, modals, settings)
   editor.rs / wrap_layout.rs   Plain text / code editor and soft-wrap layout
@@ -188,26 +191,27 @@ src/                           Rust application source
   os.rs / app_icon.rs          Single instance, Open With, LaunchServices, embedded assets
   updater.rs                   GitHub release check, minisign verify, macOS install/relaunch
   test_script.rs               Debug-only scripted input runner
-assets/                        logo.svg, icon.png, icons/*.svg, app-icons/*
+assets/                        logo.svg, icon.png, icon-dev.png (debug macOS Dock icon), icons/*.svg, app-icons/*
 bundle/                        macos-document-types.plist
+packaging/                     windows/ (zyplus.iss, wizard-*.bmp), linux/ (zyplus.desktop, AppRun, zyplus.metainfo.xml.in, icons/*)
 scripts/
   test.sh                      Unified test runner
   e2e/                         Python stdlib E2E runner and fixtures
   bundle-macos.sh              macOS Zyplus.app packager & codesign helper
   make-signing-cert.sh         Self-signed macOS code-signing secret generator
-  release/                     stamp-version.py, make-dmg.sh, make-manifest.py, signer/
+  release/                     stamp-version.py, make-dmg.sh, make-linux-packages.sh, smoke-app.sh, verify-macos-bundle.sh, verify-linux-packages.sh, verify-windows-install.ps1, make-manifest.py, signer/
   export-gpui-icons.ts         Dev-only SVG icon exporter
 tools/winid.swift              macOS window-id lookup helper for screenshots
 docs/                          Logo and migration notes (docs/migration-from-tauri.md)
 Casks/zyplus.rb                Homebrew cask
-install.sh                     macOS DMG install script
+install.sh / install.ps1       macOS DMG and Windows installer scripts
 .github/workflows/             ci.yml and release.yml
 ```
 
 ## CI and Releases
 
 - **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs on every push, pull request, and manual dispatch. The required `macos` job runs `scripts/test.sh` stages (`fmt`, `lint`, `unit`, `build`, `bundle`, `e2e`) and uploads `Zyplus.app.zip` and `e2e-report.json`. An informational (`continue-on-error: true`) `cross-platform` job checks `cargo check --all-targets` on `ubuntu-22.04` and `windows-latest`, and `ci-ok` gates branch protection on `macos`.
-- **Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** Triggered by pushing a `vX.Y.Z` tag (or `workflow_dispatch` with optional `dry_run` / `tag`). Runs the same checks as CI first (fmt, clippy, unit, e2e), builds the `aarch64-apple-darwin` binary (Apple Silicon only), smoke-launches the packaged app, packages `Zyplus_<version>_aarch64.dmg` and `Zyplus.app.tar.gz`, signs the updater tarball with `scripts/release/signer`, generates `latest.json` via `scripts/release/make-manifest.py`, publishes the GitHub release, and updates `Casks/zyplus.rb`, `Cargo.toml`, and `Cargo.lock` on `main` (for stable releases).
+- **Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** Triggered by pushing a `vX.Y.Z` tag (or `workflow_dispatch` with optional `dry_run` / `tag`). Runs the same checks as CI first (fmt, clippy, unit, e2e), builds the `aarch64-apple-darwin` binary (Apple Silicon only), verifies the bundle's name, icons and signature (`verify-macos-bundle.sh`), smoke-launches the packaged app, packages `Zyplus_<version>_aarch64.dmg` and `Zyplus.app.tar.gz`, signs the updater tarball with `scripts/release/signer`, generates `latest.json` via `scripts/release/make-manifest.py`, publishes the GitHub release, and updates `Casks/zyplus.rb`, `Cargo.toml`, and `Cargo.lock` on `main` (for stable releases).
   - **Required / optional GitHub Secrets:**
     - `TAURI_SIGNING_PRIVATE_KEY` (required for real releases; optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) — minisign private key matching `PUBKEY_B64` in `src/updater.rs` (kept in Tauri-compatible format for updater continuity; see [`docs/migration-from-tauri.md`](docs/migration-from-tauri.md)).
     - `MACOS_SIGNING_CERT` and `MACOS_SIGNING_CERT_PASSWORD` (optional; falls back to ad-hoc `-` signing when unset) — base64-encoded `.p12` certificate (`Zyplus Self-Signed`, created with `scripts/make-signing-cert.sh`) so macOS preserves Files & Folders permissions across updates.

@@ -13,7 +13,7 @@ Zyplus moved from a Tauri 2 + React/TypeScript shell (`src/` + `src-tauri/`) to 
 - **Notes folder:** Your notes remain in `<app data>/Zyplus` (`~/Library/Application Support/Zyplus` on macOS).
 - **Session file:** Previously stored inside the notes folder (`<app data>/Zyplus/session.json`), which caused it to appear in the sidebar. On launch, `src/session.rs` automatically migrates an existing `Zyplus/session.json` once to `<app data>/Zyplus-session/session.json` (`~/Library/Application Support/Zyplus-session/session.json` on macOS).
 - **Bundle identifier:** Remains `com.fankrits.zyplus-editor`, preserving macOS LaunchServices associations and folder permissions (when signed with the release certificate).
-- **In-app updater:** `src/updater.rs` reads the same Tauri-format `latest.json` manifest and verifies downloads against the same minisign public key (`PUBKEY_B64`) used by earlier releases, so existing installations can update seamlessly. It also checks `CFBundleExecutable` (`zyplus-gpui`) in the macOS `.app` bundle's `Info.plist` before replacing an installation.
+- **In-app updater:** `src/updater.rs` reads the same Tauri-format `latest.json` manifest and verifies downloads against the same minisign public key (`PUBKEY_B64`) used by earlier releases, so existing installations can update seamlessly. It also checks `CFBundleExecutable` (`zyplus-gpui`) in the macOS `.app` bundle's `Info.plist` before replacing an installation — for that reason, `Zyplus.app/Contents/MacOS/zyplus-gpui` keeps its internal binary name even though packaged artifacts ship as Zyplus (`Zyplus.exe` on Windows with embedded icon and version metadata via `build.rs`/`winresource`, `/usr/bin/zyplus` with app ID `zyplus` on Linux).
 
 ## Intentionally not ported
 

@@ -6,18 +6,25 @@ Guidance for coding agents working in `zyplus-editor`.
 
 Pure Rust + [GPUI](https://crates.io/crates/gpui) (`0.2.2`, `macos-blade` feature) native desktop app (`zyplus-gpui`), macOS-first. No Node/Bun/Tauri runtime is used to build or run the app.
 
+The Cargo crate and cargo-built binary stay `zyplus-gpui` internally; user-facing names happen at packaging time:
+- **Windows:** `Zyplus.exe` (Inno Setup with `addtopath` per-user `PATH` task, **Open with Zyplus** folder/background context menus, wizard images, legacy `zyplus-gpui.exe` upgrade cleanup, and embedded icon/version info via `build.rs` / `winresource`).
+- **Linux:** `/usr/bin/zyplus` (`.deb` / AppImage with `AppRun`, AppStream metainfo, Debian `copyright`, hicolor icons 16–512 px, `inode/directory` MIME type, and desktop/Wayland app ID `zyplus` via `APP_ID` in `src/window_chrome.rs`).
+- **macOS:** `Zyplus.app` (`CFBundleName` / `CFBundleDisplayName` = `Zyplus`), keeping `Contents/MacOS/zyplus-gpui` because `src/updater.rs` (`validate_bundle_plist`) refuses updates whose `CFBundleExecutable` differs from the running executable. Unbundled debug runs (`cargo run`) show `assets/icon-dev.png` in the Dock (`src/app_icon.rs`, compiled out of release builds via `#[cfg(all(target_os = "macos", debug_assertions))]`).
+
 ```text
 Cargo.toml / Cargo.lock     Crate `zyplus-gpui`, binary `zyplus-gpui`, bundle metadata
+build.rs                    Embeds Windows icon and version metadata via winresource
 src/                        Rust application source
-assets/                     Embedded logo.svg, icons/*.svg, icon.png, app-icons/*
+assets/                     Embedded logo.svg, icons/*.svg, icon.png, icon-dev.png (debug macOS Dock icon), app-icons/*
 bundle/                     macos-document-types.plist (mirrors scripts/bundle-macos.sh)
+packaging/                  windows/ (zyplus.iss, wizard-*.bmp), linux/ (zyplus.desktop, AppRun, zyplus.metainfo.xml.in, icons/*)
 scripts/
   test.sh                   Unified test runner (fmt|lint|unit|build|bundle|e2e|quick|all)
   e2e/                      Python stdlib E2E runner and fixtures (macOS)
   perf/                     Headless memory/CPU harness for the Linux container (run.sh, measure.sh, fixtures)
   bundle-macos.sh           Builds and signs Zyplus.app without cargo-bundle
   make-signing-cert.sh      One-off helper to create self-signed macOS signing secrets
-  release/                  Version stamping, DMG creation, manifest generation, signer
+  release/                  Version stamping, DMG/Linux packaging, smoke test, manifest generation, signer
   export-gpui-icons.ts      Dev-only icon exporter (assets/icons/*.svg)
 tools/winid.swift           Helper printing largest on-screen CGWindowNumber for a PID
 docs/                       Logo and migration notes
@@ -43,7 +50,7 @@ swiftc -O tools/winid.swift -o winid # Build window-id helper for E2E screenshot
 
 - `main.rs`: Root `Zyplus` workspace shell (sidebar tree, tabs, menus, keybindings, modals, settings, single-instance/URL handling).
 - `paths.rs`, `tree.rs`, `nav.rs`, `session.rs`: Filename validation (Windows-compatible rules across all OSes), directory tree, atomic file writes (`tree::write_atomic`), and atomic session persistence (`Zyplus-session/session.json`).
-- `os.rs`, `app_icon.rs`: CLI arg resolution, `file://` URL decoding, Unix-socket single instance, macOS LaunchServices default-app claims, embedded SVGs/Dock icon.
+- `os.rs`, `app_icon.rs`: CLI arg resolution, `file://` URL decoding, Unix-socket single instance, macOS LaunchServices default-app claims, embedded SVGs and Dock icon (`icon-dev.png` in debug builds, `icon.png` in release).
 - `view_kind.rs`, `theme.rs`, `highlight.rs`, `wrap_layout.rs`: File-type routing (`rich`/`plain`, `text`/`tree`/`table`, `table`/`text`), 10 palettes (`THEMES`), `syntect` highlighting, soft-wrap layout.
 - `editor.rs`: Plain/code text editor buffer, selection, undo/redo, find/replace.
 - `preview.rs`, `rich_model.rs`, `rich_ops.rs`, `rich_blocks.rs`, `rich_table.rs`, `rich_overlay.rs`, `rich_editor.rs`: Markdown parsing (`pulldown-cmark`) and WYSIWYG rich editor with inline/block editing, tables, and overlays (selection toolbar, `/` slash menu, link popover).
