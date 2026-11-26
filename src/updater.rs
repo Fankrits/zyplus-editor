@@ -1098,6 +1098,7 @@ impl Status {
     }
 
     /// Short name for the test script's `state` output.
+    #[cfg(debug_assertions)]
     pub fn kind(&self) -> &'static str {
         match self {
             Status::Idle => "idle",
