@@ -29,6 +29,8 @@ ratex-svg = { version = "0.1.16", default-features = false, features = ["standal
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.26"
 objc = "0.2"
+# Native NSGlassEffectView handle lookup (native_glass.rs).
+raw-window-handle = "0.6"
 # LaunchServices default-app claiming (os.rs).
 core-foundation = "0.10"
 

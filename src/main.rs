@@ -39,6 +39,7 @@ mod json_view;
 mod keymap;
 mod math;
 mod mermaid;
+mod native_glass;
 mod nav;
 mod os;
 mod paths;
@@ -519,6 +520,8 @@ struct Zyplus {
     wayland_display: Option<String>,
     /// Last backdrop appearance sent to `window.set_background_appearance`.
     window_background: Option<gpui::WindowBackgroundAppearance>,
+    /// Native macOS 26+ `NSGlassEffectView` inserted below the GPUI view.
+    native_glass: native_glass::NativeGlass,
     autosave: bool,
     autosave_tick: u64,
     find: Option<FindState>,
@@ -746,7 +749,7 @@ fn initial_theme_and_glass(
 fn glass_toggle_description(os: platform::Os) -> &'static str {
     match os {
         platform::Os::Mac => {
-            "Frosted translucent frame and sidebar using macOS vibrancy / background blur. Works with every theme."
+            "Translucent frame and sidebar using Liquid Glass on macOS 26+, vibrancy blur on older macOS. Works with every theme."
         }
         platform::Os::Windows => {
             "Frosted translucent frame and sidebar using Windows Acrylic blur. Works with every theme."
@@ -879,6 +882,7 @@ impl Zyplus {
             glass: default_glass,
             wayland_display: window_chrome::wayland_display_env(platform::Os::current()),
             window_background: None,
+            native_glass: native_glass::NativeGlass::default(),
             autosave: false,
             autosave_tick: 0,
             find: None,
@@ -1088,8 +1092,9 @@ impl Zyplus {
             )
     }
 
-    fn theme(&self, window: &Window) -> Theme {
-        Theme::for_name(&self.theme_name, window.appearance()).with_glass(self.glass)
+    fn theme(&self, window: &Window, native_glass: bool) -> Theme {
+        Theme::for_name(&self.theme_name, window.appearance())
+            .with_glass_native(self.glass, native_glass)
     }
 
     /// Moves keyboard focus into the dialog that just opened: its name field,
@@ -3461,7 +3466,8 @@ impl Zyplus {
                     } else {
                         theme.fg
                     };
-                    let hover_bg = theme.hover;
+                    let hover_bg = theme.sidebar_hover;
+                    let selected_bg = theme.sidebar_selected;
                     let accent_soft = theme.accent_soft;
                     let menu_path = row.id.clone();
                     let file_name = row.name.clone();
@@ -3484,7 +3490,7 @@ impl Zyplus {
                         .text_color(text_color)
                         .when(row.is_root, |el| el.font_weight(FontWeight::SEMIBOLD))
                         .when(is_active, |el| el.bg(accent_soft))
-                        .when(is_selected && !is_active, |el| el.bg(hover_bg))
+                        .when(is_selected && !is_active, |el| el.bg(selected_bg))
                         .when(!is_active, |el| el.hover(move |style| style.bg(hover_bg)))
                         .when(!is_root, |el| {
                             let ghost = if is_selected && selected_rows.len() > 1 {
@@ -3649,7 +3655,7 @@ impl Zyplus {
                     .cursor_pointer()
                     .text_size(px(12.0))
                     .text_color(theme.fg)
-                    .hover(move |style| style.bg(theme.hover))
+                    .hover(move |style| style.bg(theme.sidebar_hover))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_settings(SettingsSection::General, cx)
                     }))
@@ -5789,7 +5795,7 @@ fn tree_action(
     action: MenuAction,
     cx: &Context<Zyplus>,
 ) -> Stateful<Div> {
-    let hover = theme.hover;
+    let hover = theme.sidebar_hover;
     div()
         .id(SharedString::from(format!("{id_prefix}-{dir}")))
         .w(px(24.0))
@@ -5951,18 +5957,25 @@ impl Zyplus {
                 window.focus(&viewer.focus);
             }
         }
-        let raw_theme = self.theme(window);
+        let native_glass = native_glass::supported();
+        let fullscreen = window.is_fullscreen();
+        let raw_theme = self.theme(window, native_glass);
         let chrome = window_chrome::chrome_for_window(window);
         let backdrop = window_chrome::window_background_for(
             chrome.os,
             self.wayland_display.as_deref(),
             &raw_theme,
+            native_glass,
+            fullscreen,
         );
         if self.window_background != Some(backdrop) {
             window.set_background_appearance(backdrop);
             self.window_background = Some(backdrop);
         }
-        let theme = if backdrop == gpui::WindowBackgroundAppearance::Blurred {
+        let show_native_glass = backdrop == gpui::WindowBackgroundAppearance::Transparent;
+        self.native_glass
+            .sync(window, show_native_glass, raw_theme.is_dark());
+        let theme = if backdrop != gpui::WindowBackgroundAppearance::Opaque {
             raw_theme
         } else {
             raw_theme.into_opaque_chrome()
@@ -6944,7 +6957,8 @@ mod window_chrome_integration_tests {
 
     #[test]
     fn glass_toggle_description_names_platform_blur_mechanism() {
-        assert!(glass_toggle_description(platform::Os::Mac).contains("vibrancy / background blur"));
+        assert!(glass_toggle_description(platform::Os::Mac)
+            .contains("Liquid Glass on macOS 26+, vibrancy blur on older macOS"));
         assert!(glass_toggle_description(platform::Os::Windows).contains("Acrylic"));
         let linux = glass_toggle_description(platform::Os::Linux);
         assert!(linux.contains("compositor blur"));

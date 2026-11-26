@@ -971,6 +971,10 @@ impl Zyplus {
         out.push_str(&format!("sidebar_collapsed={}\n", self.sidebar_collapsed));
         out.push_str(&format!("theme={}\n", self.theme_name));
         out.push_str(&format!("glass={}\n", self.glass));
+        out.push_str(&format!(
+            "native_glass={}\n",
+            self.native_glass.is_visible()
+        ));
         let modal = match &self.modal {
             Some(Modal::Rename { .. }) => "rename",
             Some(Modal::NewFolder { .. }) => "new-folder",

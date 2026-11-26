@@ -12,26 +12,26 @@ pub const DEFAULT_GLASS: bool = true;
 
 /// Translucent chrome alphas when Glass is enabled.
 ///
-/// gpui 0.2.2 cannot adjust the OS blur radius (macOS `NSVisualEffectView`/CGS
-/// blur, Windows Acrylic, and Linux Wayland KDE blur are all fixed-radius), so
-/// tint opacity is the only lever controlling how frosted vs. see-through the
-/// chrome reads.
-///
-/// The sidebar card renders inside the window root (which already paints
-/// `frame_bg`), so `sidebar_panel_bg` is a faint overlay composited over
-/// `frame_bg`. Effective opacity over the desktop is
-/// `overlay_a + frame_a * (1 - overlay_a)` (~0.83 dark / ~0.85 light), keeping
-/// the file tree as translucent as the frame while leaving the rounded card
-/// edge discernible.
+/// - On macOS 26+ with native Liquid Glass (`NSGlassEffectView`), light
+///   palettes use a whisper-light `0.10` wash so the native glass material
+///   shines through, while dark palettes lay a deep `0.82` wash of `sidebar_bg`
+///   over the glass so light text stays legible over bright wallpapers.
+/// - On Windows (Acrylic), Linux Wayland (KDE blur), and macOS < 26
+///   (`NSVisualEffectView`), gpui 0.2.2 cannot adjust the OS blur radius, so
+///   the frostier `0.82` / `0.84` tint controls how opaque the chrome reads.
+/// - Sidebar hover and selected row fills over glass use translucent `fg`
+///   tints so rows stay legible without reading as opaque grey blocks.
+pub const GLASS_NATIVE_FRAME_ALPHA_DARK: f32 = 0.82;
+pub const GLASS_NATIVE_FRAME_ALPHA_LIGHT: f32 = 0.10;
 pub const GLASS_FRAME_ALPHA_DARK: f32 = 0.82;
 pub const GLASS_FRAME_ALPHA_LIGHT: f32 = 0.84;
-pub const GLASS_SIDEBAR_OVERLAY_ALPHA_DARK: f32 = 0.06;
-pub const GLASS_SIDEBAR_OVERLAY_ALPHA_LIGHT: f32 = 0.05;
+pub const GLASS_SIDEBAR_HOVER_ALPHA: f32 = 0.045;
+pub const GLASS_SIDEBAR_SELECTED_ALPHA: f32 = 0.072;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     /// Whether this resolved palette is a dark theme (used to pick glass tint
-    /// alphas and overlay contrast).
+    /// alphas, overlay contrast, and native Liquid Glass appearance).
     pub dark: bool,
     pub bg: Rgba,
     pub surface: Rgba,
@@ -39,15 +39,21 @@ pub struct Theme {
     pub muted: Rgba,
     pub border: Rgba,
     pub sidebar_bg: Rgba,
-    /// Whether translucent window chrome and OS backdrop blur are active.
+    /// Whether translucent window chrome and OS backdrop glass/blur are active.
     pub glass: bool,
     /// Outer window frame background (`sidebar_bg` when opaque; translucent
     /// `sidebar_bg` when Glass is on).
     pub frame_bg: Rgba,
-    /// Rounded sidebar card background (`bg` when opaque; a faint overlay over
-    /// `frame_bg` when Glass is on so the sidebar stays as translucent as the
-    /// frame).
+    /// Sidebar panel background (`bg` when opaque; fully transparent alpha 0
+    /// when Glass is on so the sidebar shares the exact same glass as the rest
+    /// of the chrome with no separate card edge).
     pub sidebar_panel_bg: Rgba,
+    /// Hover fill for rows and controls on the sidebar (`hover` when opaque;
+    /// translucent `fg` tint when Glass is on).
+    pub sidebar_hover: Rgba,
+    /// Selected-row fill in the sidebar (`hover` when opaque; translucent `fg`
+    /// tint when Glass is on).
+    pub sidebar_selected: Rgba,
     pub hover: Rgba,
     pub accent: Rgba,
     pub accent_soft: Rgba,
@@ -407,6 +413,8 @@ impl Theme {
             glass: false,
             frame_bg: surface_secondary,
             sidebar_panel_bg: bg,
+            sidebar_hover: hover,
+            sidebar_selected: hover,
             hover,
             accent,
             accent_soft: tint(accent, 0.16),
@@ -421,37 +429,62 @@ impl Theme {
         }
     }
 
-    /// Applies or clears frosted translucent window chrome for this palette.
+    /// Whether this resolved palette is a dark theme (drives glass tint alphas
+    /// and the macOS Liquid Glass `NSAppearance`).
+    pub const fn is_dark(&self) -> bool {
+        self.dark
+    }
+
+    /// Applies or clears frosted translucent window chrome for this palette
+    /// using the non-native (`Blurred`) tint curve (used by child views that
+    /// only inspect `theme.glass` and by platforms without native Liquid Glass).
+    pub fn with_glass(self, glass: bool) -> Self {
+        self.with_glass_native(glass, false)
+    }
+
+    /// Applies or clears translucent window chrome for this palette.
+    ///
+    /// When `native` is true (macOS 26+ `NSGlassEffectView`), light palettes
+    /// use [`GLASS_NATIVE_FRAME_ALPHA_LIGHT`] (`0.10`) so native Liquid Glass
+    /// dominates, while dark palettes use [`GLASS_NATIVE_FRAME_ALPHA_DARK`]
+    /// (`0.82`). Otherwise (`Blurred` on Windows, Linux Wayland, macOS < 26)
+    /// [`GLASS_FRAME_ALPHA_LIGHT`] / [`GLASS_FRAME_ALPHA_DARK`] apply.
     ///
     /// Document and overlay colours (`bg`, `surface`, `sidebar_bg`) remain
-    /// fully opaque; only `frame_bg` and `sidebar_panel_bg` are translucent.
-    /// Because the sidebar card renders over the `frame_bg` root,
-    /// `sidebar_panel_bg` is a faint overlay tinted from `fg` so the card edge
-    /// stays discernible without becoming denser than the frame.
-    pub fn with_glass(self, glass: bool) -> Self {
+    /// fully opaque. `sidebar_panel_bg` becomes fully transparent (alpha 0) so
+    /// the sidebar shares the exact same glass surface as the rest of the
+    /// chrome, and `sidebar_hover` / `sidebar_selected` switch to translucent
+    /// `fg` tints so rows remain legible over glass.
+    pub fn with_glass_native(self, glass: bool, native: bool) -> Self {
         if !glass {
             return self.into_opaque_chrome();
         }
-        let (frame_alpha, sidebar_overlay_alpha) = if self.dark {
-            (GLASS_FRAME_ALPHA_DARK, GLASS_SIDEBAR_OVERLAY_ALPHA_DARK)
-        } else {
-            (GLASS_FRAME_ALPHA_LIGHT, GLASS_SIDEBAR_OVERLAY_ALPHA_LIGHT)
+        let frame_alpha = match (native, self.dark) {
+            (true, true) => GLASS_NATIVE_FRAME_ALPHA_DARK,
+            (true, false) => GLASS_NATIVE_FRAME_ALPHA_LIGHT,
+            (false, true) => GLASS_FRAME_ALPHA_DARK,
+            (false, false) => GLASS_FRAME_ALPHA_LIGHT,
         };
         Self {
             glass: true,
             frame_bg: tint(self.sidebar_bg, frame_alpha),
-            sidebar_panel_bg: tint(self.fg, sidebar_overlay_alpha),
+            sidebar_panel_bg: tint(self.sidebar_bg, 0.0),
+            sidebar_hover: tint(self.fg, GLASS_SIDEBAR_HOVER_ALPHA),
+            sidebar_selected: tint(self.fg, GLASS_SIDEBAR_SELECTED_ALPHA),
             ..self
         }
     }
 
-    /// Degrades translucent chrome back to opaque colours when the OS or
-    /// display server cannot provide backdrop blur (e.g. Linux X11).
+    /// Degrades translucent chrome back to opaque colours when glass is off,
+    /// the window is fullscreen, or the OS/display server cannot blur (e.g.
+    /// Linux X11).
     pub fn into_opaque_chrome(self) -> Self {
         Self {
             glass: false,
             frame_bg: self.sidebar_bg,
             sidebar_panel_bg: self.bg,
+            sidebar_hover: self.hover,
+            sidebar_selected: self.hover,
             ..self
         }
     }
@@ -469,6 +502,7 @@ impl Theme {
         let accent = rgb(0x0485f7);
         let bg = rgb(0xffffff);
         let sidebar_bg = rgb(0xefeff0);
+        let hover = rgb(0xeaeaea);
         Self {
             dark: false,
             bg,
@@ -480,7 +514,9 @@ impl Theme {
             glass: false,
             frame_bg: sidebar_bg,
             sidebar_panel_bg: bg,
-            hover: rgb(0xeaeaea),
+            sidebar_hover: hover,
+            sidebar_selected: hover,
+            hover,
             accent,
             accent_soft: tint(accent, 0.15),
             selection: tint(accent, 0.15),
@@ -501,6 +537,7 @@ impl Theme {
         let accent = rgb(0x0485f7);
         let bg = rgb(0x060607);
         let sidebar_bg = rgb(0x232325);
+        let hover = rgb(0x27272a);
         Self {
             dark: true,
             bg,
@@ -512,7 +549,9 @@ impl Theme {
             glass: false,
             frame_bg: sidebar_bg,
             sidebar_panel_bg: bg,
-            hover: rgb(0x27272a),
+            sidebar_hover: hover,
+            sidebar_selected: hover,
+            hover,
             accent,
             accent_soft: tint(accent, 0.12),
             selection: tint(accent, 0.12),
@@ -610,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn glass_works_with_every_palette_keeping_documents_opaque_and_sidebar_frame_translucent() {
+    fn is_dark_matches_every_palette_and_system_appearance() {
         let cases = [
             ("system", WindowAppearance::Light, false),
             ("system", WindowAppearance::VibrantLight, false),
@@ -619,71 +658,128 @@ mod tests {
             ("light", WindowAppearance::Dark, false),
             ("dark", WindowAppearance::Light, true),
             ("latte", WindowAppearance::Dark, false),
+            ("frappe", WindowAppearance::Light, true),
+            ("macchiato", WindowAppearance::Light, true),
             ("mocha", WindowAppearance::Light, true),
             ("tokyo-night", WindowAppearance::Light, true),
+            ("tokyo-storm", WindowAppearance::Light, true),
+            ("tokyo-day", WindowAppearance::Dark, false),
+        ];
+
+        for (id, appearance, expected_dark) in cases {
+            let theme = Theme::for_name(id, appearance);
+            assert_eq!(
+                theme.is_dark(),
+                expected_dark,
+                "{id} ({appearance:?}) is_dark()"
+            );
+            assert_eq!(
+                theme.dark, expected_dark,
+                "{id} ({appearance:?}) dark field"
+            );
+            assert_eq!(
+                theme.with_glass_native(true, true).is_dark(),
+                expected_dark,
+                "{id} native glass preserves is_dark()"
+            );
+        }
+    }
+
+    #[test]
+    fn glass_works_with_every_palette_for_native_and_blurred_modes_with_transparent_sidebar() {
+        let cases = [
+            ("system", WindowAppearance::Light, false),
+            ("system", WindowAppearance::VibrantLight, false),
+            ("system", WindowAppearance::Dark, true),
+            ("system", WindowAppearance::VibrantDark, true),
+            ("light", WindowAppearance::Dark, false),
+            ("dark", WindowAppearance::Light, true),
+            ("latte", WindowAppearance::Dark, false),
+            ("frappe", WindowAppearance::Light, true),
+            ("macchiato", WindowAppearance::Light, true),
+            ("mocha", WindowAppearance::Light, true),
+            ("tokyo-night", WindowAppearance::Light, true),
+            ("tokyo-storm", WindowAppearance::Light, true),
             ("tokyo-day", WindowAppearance::Dark, false),
         ];
 
         for (id, appearance, expected_dark) in cases {
             let base = Theme::for_name(id, appearance);
-            assert_eq!(base.dark, expected_dark, "{id} ({appearance:?}) dark flag");
+            assert_eq!(base.is_dark(), expected_dark, "{id} ({appearance:?}) dark");
             assert!(!base.glass, "{id} base must start opaque");
 
-            let glass = base.with_glass(true);
-            assert!(glass.glass, "{id} glass flag");
-            assert_eq!(hex(glass.bg), hex(base.bg), "{id} bg rgb");
-            assert_eq!(hex(glass.surface), hex(base.surface), "{id} surface rgb");
-            assert_eq!(
-                hex(glass.frame_bg),
-                hex(base.sidebar_bg),
-                "{id} frame_bg derives from palette sidebar_bg"
-            );
-            assert_eq!(
-                hex(glass.sidebar_panel_bg),
-                hex(base.fg),
-                "{id} sidebar_panel_bg tints from palette fg"
-            );
+            for native in [false, true] {
+                let glass = if native {
+                    base.with_glass_native(true, true)
+                } else {
+                    base.with_glass(true)
+                };
+                assert!(glass.glass, "{id} (native={native}) glass flag");
+                assert_eq!(hex(glass.bg), hex(base.bg), "{id} bg rgb");
+                assert_eq!(hex(glass.surface), hex(base.surface), "{id} surface rgb");
+                assert_eq!(
+                    hex(glass.frame_bg),
+                    hex(base.sidebar_bg),
+                    "{id} frame_bg derives from palette sidebar_bg"
+                );
 
-            // Document & dialog surfaces stay fully opaque.
-            assert_eq!(glass.bg.a, 1.0, "{id} bg opaque");
-            assert_eq!(glass.surface.a, 1.0, "{id} surface opaque");
-            assert_eq!(glass.sidebar_bg.a, 1.0, "{id} sidebar_bg opaque");
-            assert_eq!(glass.fg.a, 1.0, "{id} fg opaque");
-            assert_eq!(glass.muted.a, 1.0, "{id} muted opaque");
+                // Document & dialog surfaces stay fully opaque.
+                assert_eq!(glass.bg.a, 1.0, "{id} bg opaque");
+                assert_eq!(glass.surface.a, 1.0, "{id} surface opaque");
+                assert_eq!(glass.sidebar_bg.a, 1.0, "{id} sidebar_bg opaque");
+                assert_eq!(glass.fg.a, 1.0, "{id} fg opaque");
+                assert_eq!(glass.muted.a, 1.0, "{id} muted opaque");
+                assert_eq!(
+                    glass.hover.a, 1.0,
+                    "{id} opaque hover preserved for dialogs"
+                );
 
-            // Frosted frame alpha matches light/dark constants.
-            let (expected_frame_a, expected_overlay_a) = if expected_dark {
-                (GLASS_FRAME_ALPHA_DARK, GLASS_SIDEBAR_OVERLAY_ALPHA_DARK)
-            } else {
-                (GLASS_FRAME_ALPHA_LIGHT, GLASS_SIDEBAR_OVERLAY_ALPHA_LIGHT)
-            };
-            assert!(
-                (glass.frame_bg.a - expected_frame_a).abs() < 1e-6,
-                "{id} frame_bg alpha"
-            );
-            assert!(
-                (glass.sidebar_panel_bg.a - expected_overlay_a).abs() < 1e-6,
-                "{id} sidebar_panel_bg overlay alpha"
-            );
+                // Frame alpha follows native vs. non-native light/dark constants.
+                let expected_frame_a = match (native, expected_dark) {
+                    (true, true) => GLASS_NATIVE_FRAME_ALPHA_DARK,
+                    (true, false) => GLASS_NATIVE_FRAME_ALPHA_LIGHT,
+                    (false, true) => GLASS_FRAME_ALPHA_DARK,
+                    (false, false) => GLASS_FRAME_ALPHA_LIGHT,
+                };
+                assert!(
+                    (glass.frame_bg.a - expected_frame_a).abs() < 1e-6,
+                    "{id} (native={native}) frame_bg alpha {}, expected {expected_frame_a}",
+                    glass.frame_bg.a
+                );
 
-            // Effective sidebar opacity over desktop (`overlay + frame * (1 - overlay)`)
-            // stays in the same translucency family as the frame (not dense/solid).
-            let effective_sidebar_a =
-                glass.sidebar_panel_bg.a + glass.frame_bg.a * (1.0 - glass.sidebar_panel_bg.a);
-            assert!(
-                (effective_sidebar_a - glass.frame_bg.a).abs() < 0.02,
-                "{id} sidebar effective alpha {effective_sidebar_a} should match frame {}",
-                glass.frame_bg.a
-            );
-            assert!(effective_sidebar_a < 0.90, "{id} sidebar must stay glass");
+                // Sidebar panel is completely transparent (alpha 0) so the sidebar
+                // shares the exact same glass as the rest of the chrome.
+                assert_eq!(
+                    glass.sidebar_panel_bg.a, 0.0,
+                    "{id} (native={native}) sidebar_panel_bg must be fully transparent"
+                );
 
-            // Turning glass off or degrading on X11 restores opaque chrome cleanly.
-            for opaque in [glass.with_glass(false), glass.into_opaque_chrome()] {
-                assert!(!opaque.glass);
-                assert_eq!(opaque.frame_bg.a, 1.0);
-                assert_eq!(opaque.sidebar_panel_bg.a, 1.0);
-                assert_eq!(hex(opaque.frame_bg), hex(base.sidebar_bg));
-                assert_eq!(hex(opaque.sidebar_panel_bg), hex(base.bg));
+                // Sidebar row hover & selected use translucent fg washes over glass.
+                assert_eq!(hex(glass.sidebar_hover), hex(base.fg));
+                assert_eq!(hex(glass.sidebar_selected), hex(base.fg));
+                assert!(
+                    (glass.sidebar_hover.a - GLASS_SIDEBAR_HOVER_ALPHA).abs() < 1e-6,
+                    "{id} sidebar_hover alpha"
+                );
+                assert!(
+                    (glass.sidebar_selected.a - GLASS_SIDEBAR_SELECTED_ALPHA).abs() < 1e-6,
+                    "{id} sidebar_selected alpha"
+                );
+
+                // Turning glass off or degrading on X11/fullscreen restores opaque chrome cleanly.
+                for opaque in [
+                    glass.with_glass(false),
+                    glass.with_glass_native(false, true),
+                    glass.into_opaque_chrome(),
+                ] {
+                    assert!(!opaque.glass);
+                    assert_eq!(opaque.frame_bg.a, 1.0);
+                    assert_eq!(opaque.sidebar_panel_bg.a, 1.0);
+                    assert_eq!(hex(opaque.frame_bg), hex(base.sidebar_bg));
+                    assert_eq!(hex(opaque.sidebar_panel_bg), hex(base.bg));
+                    assert_eq!(opaque.sidebar_hover, base.hover);
+                    assert_eq!(opaque.sidebar_selected, base.hover);
+                }
             }
         }
     }
@@ -697,10 +793,24 @@ mod tests {
                 assert_eq!(theme.bg.a, 1.0, "{} bg", option.id);
                 assert_eq!(theme.surface.a, 1.0, "{} surface", option.id);
                 assert_eq!(theme.sidebar_bg.a, 1.0, "{} sidebar_bg", option.id);
-                assert_eq!(theme.frame_bg.a, 1.0, "{} frame_bg", option.id);
                 assert_eq!(
-                    theme.sidebar_panel_bg.a, 1.0,
-                    "{} sidebar_panel_bg",
+                    theme.frame_bg, theme.sidebar_bg,
+                    "{} frame_bg == sidebar_bg",
+                    option.id
+                );
+                assert_eq!(
+                    theme.sidebar_panel_bg, theme.bg,
+                    "{} sidebar_panel_bg == bg",
+                    option.id
+                );
+                assert_eq!(
+                    theme.sidebar_hover, theme.hover,
+                    "{} sidebar_hover == hover",
+                    option.id
+                );
+                assert_eq!(
+                    theme.sidebar_selected, theme.hover,
+                    "{} sidebar_selected == hover",
                     option.id
                 );
             }

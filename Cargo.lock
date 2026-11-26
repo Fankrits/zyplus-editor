@@ -7864,6 +7864,7 @@ dependencies = [
  "ratex-parser",
  "ratex-svg",
  "ratex-types",
+ "raw-window-handle",
  "resvg",
  "rustybuzz 0.20.1",
  "serde",

@@ -337,18 +337,36 @@ pub fn supports_window_blur(os: Os, wayland_display: Option<&str>) -> bool {
 }
 
 /// Decides the [`WindowBackgroundAppearance`] for `theme` on `os` given
-/// whether `WAYLAND_DISPLAY` is set. When Glass is off the window is always
-/// opaque; when Glass is on it degrades to opaque where blur is unavailable
-/// (e.g. Linux X11).
+/// whether `WAYLAND_DISPLAY` is set, whether native macOS Liquid Glass
+/// (`NSGlassEffectView`) is supported, and whether the window is fullscreen.
+///
+/// - Fullscreen (any OS) or Glass off -> `Opaque` (no desktop behind the
+///   window).
+/// - Glass on, macOS, `native_glass` supported -> `Transparent` (the native
+///   `NSGlassEffectView` supplies the glass; avoids gpui 0.2.2's broken
+///   `NSVisualEffectMaterial::Selection` view on macOS 27).
+/// - Glass on, macOS without `NSGlassEffectView` (< 26) -> `Blurred`.
+/// - Glass on, Windows / Linux Wayland -> `Blurred`; Linux X11 -> `Opaque`.
 pub fn window_background_for(
     os: Os,
     wayland_display: Option<&str>,
     theme: &Theme,
+    native_glass: bool,
+    fullscreen: bool,
 ) -> WindowBackgroundAppearance {
-    if theme.glass && supports_window_blur(os, wayland_display) {
-        WindowBackgroundAppearance::Blurred
-    } else {
-        WindowBackgroundAppearance::Opaque
+    if !theme.glass || fullscreen {
+        return WindowBackgroundAppearance::Opaque;
+    }
+    match os {
+        Os::Mac if native_glass => WindowBackgroundAppearance::Transparent,
+        Os::Mac | Os::Windows => WindowBackgroundAppearance::Blurred,
+        Os::Linux => {
+            if supports_window_blur(os, wayland_display) {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            }
+        }
     }
 }
 
@@ -358,6 +376,7 @@ pub fn window_options_with_env(
     bounds: Bounds<Pixels>,
     wayland_display: Option<&str>,
     xdg_current_desktop: Option<&str>,
+    native_glass: bool,
 ) -> WindowOptions {
     let window_decorations = match os {
         Os::Linux => Some(preferred_linux_decorations(
@@ -367,8 +386,9 @@ pub fn window_options_with_env(
         Os::Mac | Os::Windows => None,
     };
     let default_theme = Theme::for_name(crate::theme::DEFAULT_THEME, WindowAppearance::Light)
-        .with_glass(crate::theme::DEFAULT_GLASS);
-    let window_background = window_background_for(os, wayland_display, &default_theme);
+        .with_glass_native(crate::theme::DEFAULT_GLASS, native_glass);
+    let window_background =
+        window_background_for(os, wayland_display, &default_theme, native_glass, false);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(titlebar_options(os)),
@@ -386,11 +406,13 @@ pub fn main_window_options(os: Os, bounds: Bounds<Pixels>) -> WindowOptions {
     let xdg_current_desktop = (os == Os::Linux)
         .then(|| std::env::var("XDG_CURRENT_DESKTOP").ok())
         .flatten();
+    let native_glass = crate::native_glass::supported();
     window_options_with_env(
         os,
         bounds,
         wayland_display.as_deref(),
         xdg_current_desktop.as_deref(),
+        native_glass,
     )
 }
 
@@ -946,18 +968,27 @@ mod tests {
             size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
         );
 
-        let mac = window_options_with_env(Os::Mac, bounds, None, None);
-        let mac_tb = mac.titlebar.expect("mac titlebar");
+        let mac_native = window_options_with_env(Os::Mac, bounds, None, None, true);
+        let mac_tb = mac_native.titlebar.expect("mac titlebar");
         assert!(mac_tb.appears_transparent);
         assert_eq!(
             mac_tb.traffic_light_position,
             Some(point(px(16.0), px(15.0)))
         );
-        assert_eq!(mac.app_id.as_deref(), Some(APP_ID));
-        assert_eq!(mac.window_decorations, None);
-        assert_eq!(mac.window_background, WindowBackgroundAppearance::Blurred);
+        assert_eq!(mac_native.app_id.as_deref(), Some(APP_ID));
+        assert_eq!(mac_native.window_decorations, None);
+        assert_eq!(
+            mac_native.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
 
-        let win = window_options_with_env(Os::Windows, bounds, None, None);
+        let mac_legacy = window_options_with_env(Os::Mac, bounds, None, None, false);
+        assert_eq!(
+            mac_legacy.window_background,
+            WindowBackgroundAppearance::Blurred
+        );
+
+        let win = window_options_with_env(Os::Windows, bounds, None, None, false);
         let win_tb = win.titlebar.expect("windows titlebar");
         assert!(win_tb.appears_transparent);
         assert_eq!(win_tb.traffic_light_position, None);
@@ -966,7 +997,7 @@ mod tests {
         assert_eq!(win.window_background, WindowBackgroundAppearance::Blurred);
 
         let kde_wayland =
-            window_options_with_env(Os::Linux, bounds, Some("wayland-0"), Some("KDE"));
+            window_options_with_env(Os::Linux, bounds, Some("wayland-0"), Some("KDE"), false);
         let kde_tb = kde_wayland.titlebar.expect("linux titlebar");
         assert!(!kde_tb.appears_transparent);
         assert_eq!(kde_tb.traffic_light_position, None);
@@ -981,7 +1012,8 @@ mod tests {
             WindowBackgroundAppearance::Blurred
         );
 
-        let gnome_x11 = window_options_with_env(Os::Linux, bounds, None, Some("ubuntu:GNOME"));
+        let gnome_x11 =
+            window_options_with_env(Os::Linux, bounds, None, Some("ubuntu:GNOME"), false);
         assert_eq!(
             gnome_x11.window_decorations,
             Some(WindowDecorations::Server)
@@ -991,8 +1023,13 @@ mod tests {
             WindowBackgroundAppearance::Opaque
         );
 
-        let gnome_wayland =
-            window_options_with_env(Os::Linux, bounds, Some("wayland-0"), Some("ubuntu:GNOME"));
+        let gnome_wayland = window_options_with_env(
+            Os::Linux,
+            bounds,
+            Some("wayland-0"),
+            Some("ubuntu:GNOME"),
+            false,
+        );
         assert_eq!(
             gnome_wayland.window_decorations,
             Some(WindowDecorations::Client)
@@ -1004,50 +1041,85 @@ mod tests {
     }
 
     #[test]
-    fn window_background_uses_blur_only_for_glass_on_supported_platforms() {
+    fn window_background_matrix_covers_every_os_native_glass_and_fullscreen() {
         let glass_light = Theme::for_name("system", WindowAppearance::Light).with_glass(true);
         let glass_dark = Theme::for_name("mocha", WindowAppearance::Dark).with_glass(true);
         let opaque = Theme::for_name("system", WindowAppearance::Dark).with_glass(false);
 
-        // macOS and Windows always blur for Glass, regardless of WAYLAND_DISPLAY.
-        for os in [Os::Mac, Os::Windows] {
-            assert!(supports_window_blur(os, None));
-            assert_eq!(
-                window_background_for(os, None, &glass_light),
-                WindowBackgroundAppearance::Blurred
-            );
-            assert_eq!(
-                window_background_for(os, None, &glass_dark),
-                WindowBackgroundAppearance::Blurred
-            );
-            assert_eq!(
-                window_background_for(os, None, &opaque),
-                WindowBackgroundAppearance::Opaque
-            );
-        }
-
-        // Linux Wayland requests blur for Glass; X11 (missing or blank WAYLAND_DISPLAY) degrades to Opaque.
+        assert!(supports_window_blur(Os::Mac, None));
+        assert!(supports_window_blur(Os::Windows, None));
         assert!(supports_window_blur(Os::Linux, Some("wayland-0")));
         assert!(!supports_window_blur(Os::Linux, None));
         assert!(!supports_window_blur(Os::Linux, Some("")));
         assert!(!supports_window_blur(Os::Linux, Some("   ")));
 
-        assert_eq!(
-            window_background_for(Os::Linux, Some("wayland-0"), &glass_light),
-            WindowBackgroundAppearance::Blurred
-        );
-        assert_eq!(
-            window_background_for(Os::Linux, Some("wayland-0"), &opaque),
-            WindowBackgroundAppearance::Opaque
-        );
-        assert_eq!(
-            window_background_for(Os::Linux, None, &glass_light),
-            WindowBackgroundAppearance::Opaque
-        );
-        assert_eq!(
-            window_background_for(Os::Linux, Some(""), &glass_dark),
-            WindowBackgroundAppearance::Opaque
-        );
+        // Fullscreen OR glass off ALWAYS resolves to Opaque on every OS.
+        for os in [Os::Mac, Os::Windows, Os::Linux] {
+            for wayland in [None, Some("wayland-0")] {
+                for native in [false, true] {
+                    assert_eq!(
+                        window_background_for(os, wayland, &opaque, native, false),
+                        WindowBackgroundAppearance::Opaque
+                    );
+                    assert_eq!(
+                        window_background_for(os, wayland, &opaque, native, true),
+                        WindowBackgroundAppearance::Opaque
+                    );
+                    assert_eq!(
+                        window_background_for(os, wayland, &glass_light, native, true),
+                        WindowBackgroundAppearance::Opaque
+                    );
+                    assert_eq!(
+                        window_background_for(os, wayland, &glass_dark, native, true),
+                        WindowBackgroundAppearance::Opaque
+                    );
+                }
+            }
+        }
+
+        // macOS windowed + glass: Transparent when native Liquid Glass is supported, Blurred otherwise.
+        for theme in [&glass_light, &glass_dark] {
+            assert_eq!(
+                window_background_for(Os::Mac, None, theme, true, false),
+                WindowBackgroundAppearance::Transparent
+            );
+            assert_eq!(
+                window_background_for(Os::Mac, None, theme, false, false),
+                WindowBackgroundAppearance::Blurred
+            );
+        }
+
+        // Windows windowed + glass: always Blurred (Acrylic), ignoring native_glass.
+        for theme in [&glass_light, &glass_dark] {
+            for native in [false, true] {
+                assert_eq!(
+                    window_background_for(Os::Windows, None, theme, native, false),
+                    WindowBackgroundAppearance::Blurred
+                );
+            }
+        }
+
+        // Linux windowed + glass: Blurred on Wayland, Opaque on X11 (ignoring native_glass).
+        for theme in [&glass_light, &glass_dark] {
+            for native in [false, true] {
+                assert_eq!(
+                    window_background_for(Os::Linux, Some("wayland-0"), theme, native, false),
+                    WindowBackgroundAppearance::Blurred
+                );
+                assert_eq!(
+                    window_background_for(Os::Linux, None, theme, native, false),
+                    WindowBackgroundAppearance::Opaque
+                );
+                assert_eq!(
+                    window_background_for(Os::Linux, Some(""), theme, native, false),
+                    WindowBackgroundAppearance::Opaque
+                );
+                assert_eq!(
+                    window_background_for(Os::Linux, Some("   "), theme, native, false),
+                    WindowBackgroundAppearance::Opaque
+                );
+            }
+        }
     }
 
     #[test]
