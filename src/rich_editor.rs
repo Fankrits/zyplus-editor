@@ -614,6 +614,9 @@ pub struct RichEditor {
     selecting: bool,
     /// Palette id from `theme::THEMES`.
     pub theme_name: String,
+    /// Whether translucent glass chrome is active (lets the parent
+    /// `rounded_panel` paint the rounded card background cleanly).
+    pub glass: bool,
     layout: LayoutState,
     /// Widget state: file path, chart switch, hover, last copy.
     widgets: rich_blocks::BlockState,
@@ -652,6 +655,7 @@ impl RichEditor {
             search_active: None,
             selecting: false,
             theme_name: "system".to_string(),
+            glass: false,
             layout: LayoutState::default(),
             widgets: rich_blocks::BlockState::default(),
             on_change: None,
@@ -700,6 +704,13 @@ impl RichEditor {
     pub fn set_theme(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.theme_name != name {
             self.theme_name = name.to_string();
+            cx.notify();
+        }
+    }
+
+    pub fn set_glass(&mut self, glass: bool, cx: &mut Context<Self>) {
+        if self.glass != glass {
+            self.glass = glass;
             cx.notify();
         }
     }
@@ -3526,7 +3537,7 @@ impl Element for RichElement {
 impl Render for RichEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.overlay_sync(window, cx);
-        let theme = Theme::for_name(&self.theme_name, window.appearance());
+        let theme = Theme::for_name(&self.theme_name, window.appearance()).with_glass(self.glass);
         let root = div()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)

@@ -23,7 +23,11 @@ fn default_mode() -> String {
     "plain".to_string()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+fn default_glass() -> bool {
+    crate::theme::DEFAULT_GLASS
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
     pub roots: Vec<String>,
@@ -35,11 +39,30 @@ pub struct Session {
     pub autosave: bool,
     /// Folders open in the sidebar, roots included.
     pub open_folders: Vec<String>,
-    /// A [`crate::theme::THEMES`] id; defaults to "glass" on fresh installs,
-    /// while "system" follows the OS appearance with opaque chrome.
+    /// A [`crate::theme::THEMES`] id; defaults to "system" on fresh installs.
     pub theme: String,
+    /// Translucent frosted window chrome and OS backdrop blur; defaults to on.
+    #[serde(default = "default_glass")]
+    pub glass: bool,
     /// Built-in extensions the user turned off (ids: json, csv, chart, codefiles).
     pub disabled_extensions: Vec<String>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            default_folder: None,
+            tabs: Vec::new(),
+            active_file_path: None,
+            sidebar_collapsed: false,
+            autosave: false,
+            open_folders: Vec::new(),
+            theme: String::new(),
+            glass: default_glass(),
+            disabled_extensions: Vec::new(),
+        }
+    }
 }
 
 /// Where the session lives under the app data directory `base`.
@@ -199,6 +222,45 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["session.json".to_string()]);
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn glass_defaults_on_for_missing_field_and_round_trips_both_states() {
+        assert!(Session::default().glass);
+
+        let base = scratch("glass-roundtrip");
+        let path = path_in(&base);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Older session files without `glass` default to glass = true.
+        fs::write(&path, r#"{"theme":"dark","roots":["/notes"]}"#).unwrap();
+        let legacy = read_path(&path).unwrap().unwrap();
+        assert_eq!(legacy.theme, "dark");
+        assert!(legacy.glass);
+
+        // Explicit false round-trips cleanly.
+        let off = Session {
+            theme: "mocha".into(),
+            glass: false,
+            ..Session::default()
+        };
+        save_to(&path, &off).unwrap();
+        let loaded_off = read_path(&path).unwrap().unwrap();
+        assert_eq!(loaded_off.theme, "mocha");
+        assert!(!loaded_off.glass);
+
+        // Explicit true round-trips cleanly.
+        let on = Session {
+            theme: "tokyo-night".into(),
+            glass: true,
+            ..Session::default()
+        };
+        save_to(&path, &on).unwrap();
+        let loaded_on = read_path(&path).unwrap().unwrap();
+        assert_eq!(loaded_on.theme, "tokyo-night");
+        assert!(loaded_on.glass);
+
         fs::remove_dir_all(&base).ok();
     }
 }

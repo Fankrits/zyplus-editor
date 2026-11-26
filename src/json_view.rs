@@ -1066,6 +1066,7 @@ impl TreeRow {
 
 pub struct JsonView {
     theme_name: String,
+    glass: bool,
     mode: Mode,
     style: Style,
     /// LF text the Text editor shows. Always the source of truth.
@@ -1150,6 +1151,7 @@ impl JsonView {
 
         JsonView {
             theme_name,
+            glass: false,
             mode,
             style,
             text,
@@ -1218,6 +1220,16 @@ impl JsonView {
             let input = edit.input.clone();
             input.update(cx, |editor, cx| editor.set_theme(&theme, cx));
         }
+        cx.notify();
+    }
+
+    pub fn set_glass(&mut self, glass: bool, cx: &mut Context<Self>) {
+        if self.glass == glass {
+            return;
+        }
+        self.glass = glass;
+        self.text_editor
+            .update(cx, |editor, cx| editor.set_glass(glass, cx));
         cx.notify();
     }
 
@@ -2443,7 +2455,7 @@ fn message_box(theme: &Theme, message: &str) -> Div {
 
 impl Render for JsonView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_name(&self.theme_name, window.appearance());
+        let theme = Theme::for_name(&self.theme_name, window.appearance()).with_glass(self.glass);
         match self.mode {
             Mode::Tree => self.refresh_tree(),
             Mode::Table => self.refresh_table(),

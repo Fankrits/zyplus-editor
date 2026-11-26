@@ -39,7 +39,7 @@
 //! menu <x> <y> tab <path>   opens a tab's right-click menu
 //! menu <x> <y> row <path>   opens a sidebar row's right-click menu
 //! menu <x> <y> tree         opens the empty-tree-area menu
-//! settings <section>        opens Settings on general|appearance|extensions|shortcuts|about
+//! settings <section>        opens Settings on general|appearance|extensions|shortcuts|about, or `glass on|off|toggle`
 //! dialog delete <path>      opens the delete confirmation for a path
 //! dialog unsaved <path>     opens the unsaved-changes dialog for a tab
 //! update check|download|action  the About update button's calls (action presses the shown button)
@@ -723,7 +723,7 @@ impl Zyplus {
         cx.notify();
     }
 
-    /// Opens Settings on the named section (the sidebar and tab bar buttons do the same).
+    /// Opens Settings on the named section, or toggles Glass (`glass on|off|toggle`).
     fn test_settings(&mut self, name: &str, cx: &mut Context<Self>) {
         let section = match name {
             "general" => SettingsSection::General,
@@ -731,6 +731,18 @@ impl Zyplus {
             "extensions" => SettingsSection::Extensions,
             "shortcuts" => SettingsSection::Shortcuts,
             "about" => SettingsSection::About,
+            "glass on" => {
+                self.apply_glass(true, cx);
+                return;
+            }
+            "glass off" => {
+                self.apply_glass(false, cx);
+                return;
+            }
+            "glass toggle" => {
+                self.apply_glass(!self.glass, cx);
+                return;
+            }
             other => {
                 eprintln!("[script] unknown settings section {other:?}");
                 return;
@@ -957,6 +969,8 @@ impl Zyplus {
             .unwrap_or_default();
         out.push_str(&format!("menu={}\n", menu.join("|")));
         out.push_str(&format!("sidebar_collapsed={}\n", self.sidebar_collapsed));
+        out.push_str(&format!("theme={}\n", self.theme_name));
+        out.push_str(&format!("glass={}\n", self.glass));
         let modal = match &self.modal {
             Some(Modal::Rename { .. }) => "rename",
             Some(Modal::NewFolder { .. }) => "new-folder",

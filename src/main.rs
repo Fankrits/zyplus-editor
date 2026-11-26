@@ -514,6 +514,7 @@ struct Zyplus {
     error: Option<SharedString>,
     focus_placed: bool,
     theme_name: String,
+    glass: bool,
     /// Cached `WAYLAND_DISPLAY` on Linux so we do not query the environment every frame.
     wayland_display: Option<String>,
     /// Last backdrop appearance sent to `window.set_background_appearance`.
@@ -722,26 +723,36 @@ fn live_name_error(typed: &str) -> Option<String> {
     }
 }
 
-/// Picks the initial theme id: a valid stored session theme wins, otherwise
-/// fresh installs default to `theme::DEFAULT_THEME` ("glass").
-fn initial_theme_name(stored_theme: Option<&str>) -> String {
+/// Picks the initial `(theme_name, glass)` pair from a stored session:
+/// - Fresh installs (`None`, `None`) default to `("system", true)`.
+/// - Legacy `"glass"` sessions migrate to `("system", true)`.
+/// - Valid stored theme ids are preserved with their stored `glass` flag
+///   (defaulting to `theme::DEFAULT_GLASS` when omitted).
+/// - Empty or unknown theme ids fall back to `theme::DEFAULT_THEME`.
+fn initial_theme_and_glass(
+    stored_theme: Option<&str>,
+    stored_glass: Option<bool>,
+) -> (String, bool) {
+    let glass = stored_glass.unwrap_or(theme::DEFAULT_GLASS);
     match stored_theme {
-        Some(id) if theme::THEMES.iter().any(|option| option.id == id) => id.to_string(),
-        _ => theme::DEFAULT_THEME.to_string(),
+        Some("glass") => (theme::DEFAULT_THEME.to_string(), true),
+        Some(id) if theme::THEMES.iter().any(|option| option.id == id) => (id.to_string(), glass),
+        _ => (theme::DEFAULT_THEME.to_string(), glass),
     }
 }
 
-/// Subtitle for Settings → Theme, naming the active OS backdrop blur mechanism.
-fn theme_picker_description(os: platform::Os) -> &'static str {
+/// Subtitle for Settings → Appearance → Glass, naming the active OS backdrop
+/// blur mechanism.
+fn glass_toggle_description(os: platform::Os) -> &'static str {
     match os {
         platform::Os::Mac => {
-            "Choose how Zyplus looks. Glass follows your OS appearance with vibrancy / background blur; System follows it opaque."
+            "Frosted translucent frame and sidebar using macOS vibrancy / background blur. Works with every theme."
         }
         platform::Os::Windows => {
-            "Choose how Zyplus looks. Glass follows your OS appearance with Acrylic blur; System follows it opaque."
+            "Frosted translucent frame and sidebar using Windows Acrylic blur. Works with every theme."
         }
         platform::Os::Linux => {
-            "Choose how Zyplus looks. Glass follows your OS appearance with compositor blur on Wayland (KDE blur protocol; opaque on X11); System follows it opaque."
+            "Frosted translucent frame and sidebar using Wayland compositor blur (KDE blur protocol; opaque on X11). Works with every theme."
         }
     }
 }
@@ -851,6 +862,7 @@ fn actions_menu_items(path: &str, dirty: bool, on_disk: bool) -> Vec<MenuItem> {
 
 impl Zyplus {
     fn new(cx: &mut Context<Self>) -> Self {
+        let (default_theme, default_glass) = initial_theme_and_glass(None, None);
         let mut this = Self {
             focus: cx.focus_handle(),
             next_tab_id: 1,
@@ -863,7 +875,8 @@ impl Zyplus {
             default_folder: None,
             error: None,
             focus_placed: false,
-            theme_name: initial_theme_name(None),
+            theme_name: default_theme,
+            glass: default_glass,
             wayland_display: window_chrome::wayland_display_env(platform::Os::current()),
             window_background: None,
             autosave: false,
@@ -912,9 +925,14 @@ impl Zyplus {
         };
 
         let mut restored = false;
+        let mut migrated_theme = false;
         if let Some(stored) = stored {
             let had_content = !stored.roots.is_empty() || !stored.tabs.is_empty();
-            this.theme_name = initial_theme_name(Some(&stored.theme));
+            let (theme_name, glass) =
+                initial_theme_and_glass(Some(&stored.theme), Some(stored.glass));
+            migrated_theme = stored.theme == "glass";
+            this.theme_name = theme_name;
+            this.glass = glass;
             this.autosave = stored.autosave;
             this.sidebar_collapsed = stored.sidebar_collapsed;
             this.default_folder = stored.default_folder;
@@ -953,7 +971,7 @@ impl Zyplus {
             this.welcome = true;
         }
 
-        if !restored
+        if (!restored || migrated_theme)
             && may_overwrite_session(this.restore_failed, this.roots.len(), this.tabs.len())
         {
             this.persist();
@@ -1038,6 +1056,7 @@ impl Zyplus {
         let path = self.tabs[index].path.clone();
         let tab_id = self.tabs[index].id;
         let theme_name = self.theme_name.clone();
+        let glass = self.effective_glass();
         let charts = self.extension_enabled("chart");
         let mermaid = self.extension_enabled("mermaid");
         let katex = self.extension_enabled("katex");
@@ -1045,6 +1064,7 @@ impl Zyplus {
         let rich = cx.new(|cx| {
             let mut editor = RichEditor::new(cx);
             editor.theme_name = theme_name;
+            editor.glass = glass;
             editor.set_file_path(Some(std::path::PathBuf::from(&path)), cx);
             editor.set_charts_enabled(charts, cx);
             editor.set_mermaid_enabled(mermaid, cx);
@@ -1060,8 +1080,16 @@ impl Zyplus {
         self.tabs[index].rich = Some(rich);
     }
 
+    fn effective_glass(&self) -> bool {
+        self.glass
+            && window_chrome::supports_window_blur(
+                platform::Os::current(),
+                self.wayland_display.as_deref(),
+            )
+    }
+
     fn theme(&self, window: &Window) -> Theme {
-        Theme::for_name(&self.theme_name, window.appearance())
+        Theme::for_name(&self.theme_name, window.appearance()).with_glass(self.glass)
     }
 
     /// Moves keyboard focus into the dialog that just opened: its name field,
@@ -1113,6 +1141,7 @@ impl Zyplus {
             autosave: self.autosave,
             open_folders: self.open_folders.iter().cloned().collect(),
             theme: self.theme_name.clone(),
+            glass: self.glass,
             disabled_extensions: self.disabled_extensions.iter().cloned().collect(),
         };
         let _ = session::save(&stored);
@@ -1138,6 +1167,7 @@ impl Zyplus {
             None => view_kind::default_mode(kind),
         };
         let theme_name = self.theme_name.clone();
+        let glass = self.effective_glass();
         let workspace = cx.entity();
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -1146,6 +1176,7 @@ impl Zyplus {
             ViewKind::Csv => {
                 let csv = cx.new(|cx| CsvView::new(path, &content, &theme_name, cx));
                 csv.update(cx, |view, cx| {
+                    view.set_glass(glass, cx);
                     view.on_change = Some(edit_reporter(workspace.clone(), tab_id));
                     if let Some(wanted) = wanted {
                         view.select_mode(wanted, None, cx);
@@ -1161,6 +1192,7 @@ impl Zyplus {
             ViewKind::Json => {
                 let json = cx.new(|cx| JsonView::new(&content, &theme_name, cx));
                 json.update(cx, |view, cx| {
+                    view.set_glass(glass, cx);
                     view.on_change = Some(edit_reporter(workspace.clone(), tab_id));
                     if let Some(wanted) = wanted {
                         view.set_mode(wanted, cx);
@@ -1178,6 +1210,7 @@ impl Zyplus {
                     let mut editor = Editor::new(false, cx);
                     editor.set_text(&content, cx);
                     editor.theme_name = theme_name.clone();
+                    editor.glass = glass;
                     editor
                 });
                 editor.update(cx, |editor, cx| {
@@ -2888,6 +2921,28 @@ impl Zyplus {
         }
         if let Some(Modal::Rename { input, .. }) = &self.modal {
             input.update(cx, |editor, cx| editor.set_theme(name, cx));
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    fn apply_glass(&mut self, glass: bool, cx: &mut Context<Self>) {
+        if self.glass == glass {
+            return;
+        }
+        self.glass = glass;
+        let effective = self.effective_glass();
+        for tab in &self.tabs {
+            if let Some(rich) = &tab.rich {
+                rich.update(cx, |editor, cx| editor.set_glass(effective, cx));
+            }
+            match &tab.view {
+                TabView::Text(editor) => {
+                    editor.update(cx, |editor, cx| editor.set_glass(effective, cx))
+                }
+                TabView::Csv(view) => view.update(cx, |view, cx| view.set_glass(effective, cx)),
+                TabView::Json(view) => view.update(cx, |view, cx| view.set_glass(effective, cx)),
+            }
         }
         self.persist();
         cx.notify();
@@ -4898,19 +4953,45 @@ impl Zyplus {
                         _ => groups.push((option.group, vec![card])),
                     }
                 }
-                let mut body = div().flex().flex_col().gap_4().p_4().child(
+                let mut body =
                     div()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
-                        .child(settings_heading(theme, "Theme"))
+                        .gap_4()
+                        .p_4()
+                        .child(settings_heading(theme, "Appearance"))
+                        .child(
+                            div().pb_3().border_b_1().border_color(theme.border).child(
+                                settings_row(
+                                    theme,
+                                    "Glass",
+                                    Some(glass_toggle_description(platform::Os::current()).into()),
+                                    Some(
+                                        toggle_switch(theme, "glass-toggle", self.glass)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_glass(!this.glass, cx);
+                                            }))
+                                            .into_any_element(),
+                                    ),
+                                ),
+                            ),
+                        )
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(theme.muted)
-                                .child(theme_picker_description(platform::Os::current())),
-                        ),
-                );
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg)
+                                        .child("Theme"),
+                                )
+                                .child(div().text_size(px(11.0)).text_color(theme.muted).child(
+                                    "Choose a colour palette. System follows your OS appearance.",
+                                )),
+                        );
                 for (group, cards) in groups {
                     let mut grid = div().flex().flex_col().gap_2().child(
                         div()
@@ -5461,8 +5542,8 @@ fn theme_card(
 }
 
 /// A miniature app window: sidebar strip on the left, a heading bar in the accent
-/// colour and three text lines on the right. "System" and "Glass" show a light half
-/// and a dark half; "Glass" shows a frosted tinted frame with an opaque document card.
+/// colour and three text lines on the right. "System" shows a light half and a
+/// dark half.
 fn theme_preview(theme: &Theme, id: &str, swatch: [u32; 3]) -> Div {
     let [bg, surface, accent] = swatch.map(rgb);
     let mut window = div()
@@ -5474,82 +5555,6 @@ fn theme_preview(theme: &Theme, id: &str, swatch: [u32; 3]) -> Div {
         .rounded(px(7.0))
         .border_1()
         .border_color(theme.border);
-    if id == "glass" {
-        // Light frosted half (swatch[0]) and dark frosted half (swatch[1]),
-        // each with a semi-translucent sidebar strip and an opaque document card.
-        let halves = [
-            (
-                bg,
-                Rgba {
-                    a: 0.72,
-                    ..rgb(0xffffff)
-                },
-                rgb(0xffffff),
-                rgb(0xe4e4e7),
-                accent,
-            ),
-            (
-                surface,
-                Rgba {
-                    a: 0.72,
-                    ..rgb(0x060607)
-                },
-                rgb(0x18181b),
-                rgb(0x3f3f46),
-                rgb(0x63b3ff),
-            ),
-        ];
-        for (frame, sidebar, card, line_color, bar) in halves {
-            let line = |width: f32| {
-                div()
-                    .w(gpui::relative(width))
-                    .h(px(3.0))
-                    .rounded(px(2.0))
-                    .bg(line_color)
-            };
-            window = window.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .gap_1()
-                    .p_1p5()
-                    .bg(frame)
-                    .child(
-                        div()
-                            .w(gpui::relative(0.28))
-                            .h_full()
-                            .rounded(px(3.0))
-                            .bg(sidebar),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h_full()
-                            .gap_1()
-                            .p_1()
-                            .rounded(px(4.0))
-                            .bg(card)
-                            .child(
-                                div()
-                                    .w(gpui::relative(0.55))
-                                    .h(px(4.0))
-                                    .rounded(px(2.0))
-                                    .bg(bar),
-                            )
-                            .child(line(1.0))
-                            .child(line(0.85))
-                            .child(line(0.6)),
-                    ),
-            );
-        }
-        return window;
-    }
     let halves: Vec<(Rgba, Rgba, Rgba)> = if id == "system" {
         vec![
             (rgb(0xffffff), rgb(0xe4e4e7), rgb(0x006fee)),
@@ -6893,22 +6898,57 @@ mod window_chrome_integration_tests {
     }
 
     #[test]
-    fn initial_theme_defaults_to_glass_and_preserves_valid_stored_theme() {
-        assert_eq!(initial_theme_name(None), "glass");
-        assert_eq!(initial_theme_name(Some("")), "glass");
-        assert_eq!(initial_theme_name(Some("unknown-theme")), "glass");
-        assert_eq!(initial_theme_name(Some("system")), "system");
-        assert_eq!(initial_theme_name(Some("dark")), "dark");
-        assert_eq!(initial_theme_name(Some("glass")), "glass");
-        assert_eq!(initial_theme_name(Some("mocha")), "mocha");
+    fn initial_theme_and_glass_defaults_on_migrates_legacy_glass_and_preserves_valid_values() {
+        // Fresh install: system + glass on.
+        assert_eq!(initial_theme_and_glass(None, None), ("system".into(), true));
+        // Empty / unknown theme falls back to system, keeping stored glass preference.
+        assert_eq!(
+            initial_theme_and_glass(Some(""), None),
+            ("system".into(), true)
+        );
+        assert_eq!(
+            initial_theme_and_glass(Some("unknown-theme"), Some(false)),
+            ("system".into(), false)
+        );
+        // Valid stored themes keep their id and glass toggle (defaulting to on when absent).
+        assert_eq!(
+            initial_theme_and_glass(Some("system"), Some(false)),
+            ("system".into(), false)
+        );
+        assert_eq!(
+            initial_theme_and_glass(Some("dark"), None),
+            ("dark".into(), true)
+        );
+        assert_eq!(
+            initial_theme_and_glass(Some("mocha"), Some(true)),
+            ("mocha".into(), true)
+        );
+        assert_eq!(
+            initial_theme_and_glass(Some("mocha"), Some(false)),
+            ("mocha".into(), false)
+        );
+        // Legacy "glass" theme id migrates to "system" with glass enabled.
+        assert_eq!(
+            initial_theme_and_glass(Some("glass"), None),
+            ("system".into(), true)
+        );
+        assert_eq!(
+            initial_theme_and_glass(Some("glass"), Some(true)),
+            ("system".into(), true)
+        );
+        assert_eq!(
+            initial_theme_and_glass(Some("glass"), Some(false)),
+            ("system".into(), true)
+        );
     }
 
     #[test]
-    fn theme_picker_description_names_platform_blur_mechanism() {
-        assert!(theme_picker_description(platform::Os::Mac).contains("vibrancy / background blur"));
-        assert!(theme_picker_description(platform::Os::Windows).contains("Acrylic"));
-        let linux = theme_picker_description(platform::Os::Linux);
+    fn glass_toggle_description_names_platform_blur_mechanism() {
+        assert!(glass_toggle_description(platform::Os::Mac).contains("vibrancy / background blur"));
+        assert!(glass_toggle_description(platform::Os::Windows).contains("Acrylic"));
+        let linux = glass_toggle_description(platform::Os::Linux);
         assert!(linux.contains("compositor blur"));
         assert!(linux.contains("KDE blur protocol"));
+        assert!(linux.contains("opaque on X11"));
     }
 }

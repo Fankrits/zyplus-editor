@@ -518,6 +518,7 @@ pub struct CsvView {
     /// table in Table mode.
     content: String,
     theme_name: String,
+    glass: bool,
     /// (record, column). Record 0 is the header.
     selected: (usize, usize),
     editing: Option<(usize, usize)>,
@@ -587,6 +588,7 @@ impl CsvView {
             parse_error,
             content: content.to_string(),
             theme_name,
+            glass: false,
             selected: (0, 0),
             editing: None,
             editing_original: String::new(),
@@ -617,6 +619,16 @@ impl CsvView {
             .update(cx, |editor, cx| editor.set_theme(name, cx));
         self.text_editor
             .update(cx, |editor, cx| editor.set_theme(name, cx));
+        cx.notify();
+    }
+
+    pub fn set_glass(&mut self, glass: bool, cx: &mut Context<Self>) {
+        if self.glass == glass {
+            return;
+        }
+        self.glass = glass;
+        self.text_editor
+            .update(cx, |editor, cx| editor.set_glass(glass, cx));
         cx.notify();
     }
 
@@ -1311,7 +1323,7 @@ impl Focusable for CsvView {
 
 impl Render for CsvView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_name(&self.theme_name, window.appearance());
+        let theme = Theme::for_name(&self.theme_name, window.appearance()).with_glass(self.glass);
         let body = match self.mode {
             Mode::Table => self.render_table(theme, cx),
             Mode::Text => self.render_text(),

@@ -337,8 +337,9 @@ pub fn supports_window_blur(os: Os, wayland_display: Option<&str>) -> bool {
 }
 
 /// Decides the [`WindowBackgroundAppearance`] for `theme` on `os` given
-/// whether `WAYLAND_DISPLAY` is set. Non-glass themes are always opaque; Glass
-/// degrades to opaque where blur is unavailable (e.g. Linux X11).
+/// whether `WAYLAND_DISPLAY` is set. When Glass is off the window is always
+/// opaque; when Glass is on it degrades to opaque where blur is unavailable
+/// (e.g. Linux X11).
 pub fn window_background_for(
     os: Os,
     wayland_display: Option<&str>,
@@ -365,7 +366,8 @@ pub fn window_options_with_env(
         )),
         Os::Mac | Os::Windows => None,
     };
-    let default_theme = Theme::for_name(crate::theme::DEFAULT_THEME, WindowAppearance::Light);
+    let default_theme = Theme::for_name(crate::theme::DEFAULT_THEME, WindowAppearance::Light)
+        .with_glass(crate::theme::DEFAULT_GLASS);
     let window_background = window_background_for(os, wayland_display, &default_theme);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1003,9 +1005,9 @@ mod tests {
 
     #[test]
     fn window_background_uses_blur_only_for_glass_on_supported_platforms() {
-        let glass_light = Theme::for_name("glass", WindowAppearance::Light);
-        let glass_dark = Theme::for_name("glass", WindowAppearance::Dark);
-        let opaque = Theme::for_name("system", WindowAppearance::Dark);
+        let glass_light = Theme::for_name("system", WindowAppearance::Light).with_glass(true);
+        let glass_dark = Theme::for_name("mocha", WindowAppearance::Dark).with_glass(true);
+        let opaque = Theme::for_name("system", WindowAppearance::Dark).with_glass(false);
 
         // macOS and Windows always blur for Glass, regardless of WAYLAND_DISPLAY.
         for os in [Os::Mac, Os::Windows] {

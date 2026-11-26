@@ -179,6 +179,9 @@ pub struct Editor {
     pad_y: f32,
     /// Palette id from `theme::THEMES`; "system" follows the OS appearance.
     pub theme_name: String,
+    /// Whether translucent glass chrome is active (skips painting square bg on
+    /// multi-line editors so the parent `rounded_panel` forms the corners).
+    pub glass: bool,
     /// The language the buffer is coloured as; `None` keeps the line-level Markdown colouring.
     language: Option<&'static str>,
     /// Built on first use and kept across repaints; see `highlight::LineCache`.
@@ -325,6 +328,7 @@ impl Editor {
             pad_x: PAD_X,
             pad_y: PAD_Y,
             theme_name: "system".to_string(),
+            glass: false,
             language: None,
             highlighter: None,
             layout: LayoutState::default(),
@@ -350,6 +354,13 @@ impl Editor {
     pub fn set_theme(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.theme_name != name {
             self.theme_name = name.to_string();
+            cx.notify();
+        }
+    }
+
+    pub fn set_glass(&mut self, glass: bool, cx: &mut Context<Self>) {
+        if self.glass != glass {
+            self.glass = glass;
             cx.notify();
         }
     }
@@ -1836,7 +1847,7 @@ impl Element for EditorElement {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_name(&self.theme_name, window.appearance());
+        let theme = Theme::for_name(&self.theme_name, window.appearance()).with_glass(self.glass);
         div()
             .key_context("Editor")
             .track_focus(&self.focus)

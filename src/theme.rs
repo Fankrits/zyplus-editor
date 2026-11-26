@@ -1,19 +1,38 @@
-//! Colours for the native app: the Glass translucent theme plus the ten opaque
-//! palettes the web build offers, with light/dark system bases.
+//! Colours for the native app: the ten palettes the web build offers, with
+//! light/dark system bases and an optional frosted-glass chrome overlay that
+//! works with every palette.
 
 use gpui::{rgb, Rgba, WindowAppearance};
 
 /// Theme selected on a fresh install when no stored session theme exists.
-pub const DEFAULT_THEME: &str = "glass";
+pub const DEFAULT_THEME: &str = "system";
+/// Whether frosted translucent window chrome is enabled on a fresh install or
+/// for sessions saved before the `glass` field existed.
+pub const DEFAULT_GLASS: bool = true;
 
-/// Alpha for the translucent outer window frame on the Glass theme.
-const GLASS_FRAME_ALPHA: f32 = 0.62;
-/// Alpha for the translucent sidebar panel on the Glass theme (slightly more
-/// opaque than the frame so file names stay legible over busy wallpapers).
-const GLASS_PANEL_ALPHA: f32 = 0.76;
+/// Translucent chrome alphas when Glass is enabled.
+///
+/// gpui 0.2.2 cannot adjust the OS blur radius (macOS `NSVisualEffectView`/CGS
+/// blur, Windows Acrylic, and Linux Wayland KDE blur are all fixed-radius), so
+/// tint opacity is the only lever controlling how frosted vs. see-through the
+/// chrome reads.
+///
+/// The sidebar card renders inside the window root (which already paints
+/// `frame_bg`), so `sidebar_panel_bg` is a faint overlay composited over
+/// `frame_bg`. Effective opacity over the desktop is
+/// `overlay_a + frame_a * (1 - overlay_a)` (~0.83 dark / ~0.85 light), keeping
+/// the file tree as translucent as the frame while leaving the rounded card
+/// edge discernible.
+pub const GLASS_FRAME_ALPHA_DARK: f32 = 0.82;
+pub const GLASS_FRAME_ALPHA_LIGHT: f32 = 0.84;
+pub const GLASS_SIDEBAR_OVERLAY_ALPHA_DARK: f32 = 0.06;
+pub const GLASS_SIDEBAR_OVERLAY_ALPHA_LIGHT: f32 = 0.05;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
+    /// Whether this resolved palette is a dark theme (used to pick glass tint
+    /// alphas and overlay contrast).
+    pub dark: bool,
     pub bg: Rgba,
     pub surface: Rgba,
     pub fg: Rgba,
@@ -22,11 +41,12 @@ pub struct Theme {
     pub sidebar_bg: Rgba,
     /// Whether translucent window chrome and OS backdrop blur are active.
     pub glass: bool,
-    /// Outer window frame background (`sidebar_bg` on opaque themes,
-    /// translucent on `glass`).
+    /// Outer window frame background (`sidebar_bg` when opaque; translucent
+    /// `sidebar_bg` when Glass is on).
     pub frame_bg: Rgba,
-    /// Rounded sidebar card background (`bg` on opaque themes, translucent on
-    /// `glass`).
+    /// Rounded sidebar card background (`bg` when opaque; a faint overlay over
+    /// `frame_bg` when Glass is on so the sidebar stays as translucent as the
+    /// frame).
     pub sidebar_panel_bg: Rgba,
     pub hover: Rgba,
     pub accent: Rgba,
@@ -180,14 +200,8 @@ pub struct ThemeOption {
     pub swatch: [u32; 3],
 }
 
-/// Picker order and grouping: Glass first, followed by the web `THEMES` table.
-pub const THEMES: [ThemeOption; 11] = [
-    ThemeOption {
-        id: "glass",
-        label: "Glass",
-        group: "Base",
-        swatch: [0xdbe7f5, 0x253042, 0x0485f7],
-    },
+/// Picker order and grouping, matching the web `THEMES` table.
+pub const THEMES: [ThemeOption; 10] = [
     ThemeOption {
         id: "system",
         label: "System",
@@ -258,7 +272,6 @@ impl Theme {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         match name {
-            "glass" => Self::glass(system_dark),
             "system" | "" => {
                 if system_dark {
                     Self::dark()
@@ -384,6 +397,7 @@ impl Theme {
         code: Rgba,
     ) -> Self {
         Self {
+            dark,
             bg,
             surface: bg,
             fg,
@@ -407,17 +421,27 @@ impl Theme {
         }
     }
 
-    /// Frosted translucent window chrome following the light or dark base.
+    /// Applies or clears frosted translucent window chrome for this palette.
     ///
     /// Document and overlay colours (`bg`, `surface`, `sidebar_bg`) remain
     /// fully opaque; only `frame_bg` and `sidebar_panel_bg` are translucent.
-    pub fn glass(dark: bool) -> Self {
-        let base = if dark { Self::dark() } else { Self::light() };
+    /// Because the sidebar card renders over the `frame_bg` root,
+    /// `sidebar_panel_bg` is a faint overlay tinted from `fg` so the card edge
+    /// stays discernible without becoming denser than the frame.
+    pub fn with_glass(self, glass: bool) -> Self {
+        if !glass {
+            return self.into_opaque_chrome();
+        }
+        let (frame_alpha, sidebar_overlay_alpha) = if self.dark {
+            (GLASS_FRAME_ALPHA_DARK, GLASS_SIDEBAR_OVERLAY_ALPHA_DARK)
+        } else {
+            (GLASS_FRAME_ALPHA_LIGHT, GLASS_SIDEBAR_OVERLAY_ALPHA_LIGHT)
+        };
         Self {
             glass: true,
-            frame_bg: tint(base.sidebar_bg, GLASS_FRAME_ALPHA),
-            sidebar_panel_bg: tint(base.bg, GLASS_PANEL_ALPHA),
-            ..base
+            frame_bg: tint(self.sidebar_bg, frame_alpha),
+            sidebar_panel_bg: tint(self.fg, sidebar_overlay_alpha),
+            ..self
         }
     }
 
@@ -446,6 +470,7 @@ impl Theme {
         let bg = rgb(0xffffff);
         let sidebar_bg = rgb(0xefeff0);
         Self {
+            dark: false,
             bg,
             surface: rgb(0xffffff),
             fg: rgb(0x18181b),
@@ -477,6 +502,7 @@ impl Theme {
         let bg = rgb(0x060607);
         let sidebar_bg = rgb(0x232325);
         Self {
+            dark: true,
             bg,
             surface: rgb(0x18181b),
             fg: rgb(0xfcfcfc),
@@ -558,7 +584,6 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "glass",
                 "system",
                 "light",
                 "dark",
@@ -573,59 +598,102 @@ mod tests {
         );
         let groups: Vec<&str> = THEMES.iter().map(|t| t.group).collect();
         assert_eq!(groups[0], "Base");
-        assert_eq!(groups[4], "Catppuccin");
-        assert_eq!(groups[8], "Tokyo Night");
-        assert_eq!(DEFAULT_THEME, "glass");
+        assert_eq!(groups[3], "Catppuccin");
+        assert_eq!(groups[7], "Tokyo Night");
+        assert_eq!(DEFAULT_THEME, "system");
+        const { assert!(DEFAULT_GLASS) };
         assert_eq!(THEMES[0].id, DEFAULT_THEME);
-        assert_eq!(THEMES[0].label, "Glass");
+        assert_eq!(THEMES[0].label, "System");
         // Spot-check against src/lib/theme.ts: [background, surface, accent].
-        assert_eq!(THEMES[3].swatch, [0x18181b, 0x3f3f46, 0x63b3ff]);
-        assert_eq!(THEMES[10].swatch, [0xe1e2e7, 0xc4c8da, 0x2e7de9]);
+        assert_eq!(THEMES[2].swatch, [0x18181b, 0x3f3f46, 0x63b3ff]);
+        assert_eq!(THEMES[9].swatch, [0xe1e2e7, 0xc4c8da, 0x2e7de9]);
     }
 
     #[test]
-    fn glass_follows_appearance_with_translucent_chrome_and_opaque_document_colours() {
-        for (appearance, expected_bg, expected_surface, expected_frame) in [
-            (WindowAppearance::Light, 0xffffff, 0xffffff, 0xefeff0),
-            (WindowAppearance::VibrantLight, 0xffffff, 0xffffff, 0xefeff0),
-            (WindowAppearance::Dark, 0x060607, 0x18181b, 0x232325),
-            (WindowAppearance::VibrantDark, 0x060607, 0x18181b, 0x232325),
-        ] {
-            let glass = Theme::for_name("glass", appearance);
-            assert!(glass.glass);
-            assert_eq!(hex(glass.bg), expected_bg);
-            assert_eq!(hex(glass.surface), expected_surface);
-            assert_eq!(hex(glass.frame_bg), expected_frame);
-            assert_eq!(hex(glass.sidebar_panel_bg), expected_bg);
+    fn glass_works_with_every_palette_keeping_documents_opaque_and_sidebar_frame_translucent() {
+        let cases = [
+            ("system", WindowAppearance::Light, false),
+            ("system", WindowAppearance::VibrantLight, false),
+            ("system", WindowAppearance::Dark, true),
+            ("system", WindowAppearance::VibrantDark, true),
+            ("light", WindowAppearance::Dark, false),
+            ("dark", WindowAppearance::Light, true),
+            ("latte", WindowAppearance::Dark, false),
+            ("mocha", WindowAppearance::Light, true),
+            ("tokyo-night", WindowAppearance::Light, true),
+            ("tokyo-day", WindowAppearance::Dark, false),
+        ];
+
+        for (id, appearance, expected_dark) in cases {
+            let base = Theme::for_name(id, appearance);
+            assert_eq!(base.dark, expected_dark, "{id} ({appearance:?}) dark flag");
+            assert!(!base.glass, "{id} base must start opaque");
+
+            let glass = base.with_glass(true);
+            assert!(glass.glass, "{id} glass flag");
+            assert_eq!(hex(glass.bg), hex(base.bg), "{id} bg rgb");
+            assert_eq!(hex(glass.surface), hex(base.surface), "{id} surface rgb");
+            assert_eq!(
+                hex(glass.frame_bg),
+                hex(base.sidebar_bg),
+                "{id} frame_bg derives from palette sidebar_bg"
+            );
+            assert_eq!(
+                hex(glass.sidebar_panel_bg),
+                hex(base.fg),
+                "{id} sidebar_panel_bg tints from palette fg"
+            );
 
             // Document & dialog surfaces stay fully opaque.
-            assert_eq!(glass.bg.a, 1.0);
-            assert_eq!(glass.surface.a, 1.0);
-            assert_eq!(glass.sidebar_bg.a, 1.0);
-            assert_eq!(glass.fg.a, 1.0);
-            assert_eq!(glass.muted.a, 1.0);
+            assert_eq!(glass.bg.a, 1.0, "{id} bg opaque");
+            assert_eq!(glass.surface.a, 1.0, "{id} surface opaque");
+            assert_eq!(glass.sidebar_bg.a, 1.0, "{id} sidebar_bg opaque");
+            assert_eq!(glass.fg.a, 1.0, "{id} fg opaque");
+            assert_eq!(glass.muted.a, 1.0, "{id} muted opaque");
 
-            // Chrome surfaces are translucent, with sidebar panel slightly more opaque than frame.
-            assert!(glass.frame_bg.a > 0.4 && glass.frame_bg.a < 1.0);
-            assert!(glass.sidebar_panel_bg.a > glass.frame_bg.a);
-            assert!(glass.sidebar_panel_bg.a < 1.0);
+            // Frosted frame alpha matches light/dark constants.
+            let (expected_frame_a, expected_overlay_a) = if expected_dark {
+                (GLASS_FRAME_ALPHA_DARK, GLASS_SIDEBAR_OVERLAY_ALPHA_DARK)
+            } else {
+                (GLASS_FRAME_ALPHA_LIGHT, GLASS_SIDEBAR_OVERLAY_ALPHA_LIGHT)
+            };
+            assert!(
+                (glass.frame_bg.a - expected_frame_a).abs() < 1e-6,
+                "{id} frame_bg alpha"
+            );
+            assert!(
+                (glass.sidebar_panel_bg.a - expected_overlay_a).abs() < 1e-6,
+                "{id} sidebar_panel_bg overlay alpha"
+            );
 
-            // Opaque fallback strips translucency cleanly without changing RGB channels.
-            let opaque = glass.into_opaque_chrome();
-            assert!(!opaque.glass);
-            assert_eq!(opaque.frame_bg.a, 1.0);
-            assert_eq!(opaque.sidebar_panel_bg.a, 1.0);
-            assert_eq!(hex(opaque.frame_bg), expected_frame);
-            assert_eq!(hex(opaque.sidebar_panel_bg), expected_bg);
+            // Effective sidebar opacity over desktop (`overlay + frame * (1 - overlay)`)
+            // stays in the same translucency family as the frame (not dense/solid).
+            let effective_sidebar_a =
+                glass.sidebar_panel_bg.a + glass.frame_bg.a * (1.0 - glass.sidebar_panel_bg.a);
+            assert!(
+                (effective_sidebar_a - glass.frame_bg.a).abs() < 0.02,
+                "{id} sidebar effective alpha {effective_sidebar_a} should match frame {}",
+                glass.frame_bg.a
+            );
+            assert!(effective_sidebar_a < 0.90, "{id} sidebar must stay glass");
+
+            // Turning glass off or degrading on X11 restores opaque chrome cleanly.
+            for opaque in [glass.with_glass(false), glass.into_opaque_chrome()] {
+                assert!(!opaque.glass);
+                assert_eq!(opaque.frame_bg.a, 1.0);
+                assert_eq!(opaque.sidebar_panel_bg.a, 1.0);
+                assert_eq!(hex(opaque.frame_bg), hex(base.sidebar_bg));
+                assert_eq!(hex(opaque.sidebar_panel_bg), hex(base.bg));
+            }
         }
     }
 
     #[test]
-    fn non_glass_themes_keep_fully_opaque_chrome_and_document_colours() {
-        for option in THEMES.iter().filter(|option| option.id != "glass") {
+    fn base_themes_keep_fully_opaque_chrome_and_document_colours() {
+        for option in THEMES.iter() {
             for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
                 let theme = Theme::for_name(option.id, appearance);
-                assert!(!theme.glass, "{} must not be glass", option.id);
+                assert!(!theme.glass, "{} must default opaque", option.id);
                 assert_eq!(theme.bg.a, 1.0, "{} bg", option.id);
                 assert_eq!(theme.surface.a, 1.0, "{} surface", option.id);
                 assert_eq!(theme.sidebar_bg.a, 1.0, "{} sidebar_bg", option.id);
