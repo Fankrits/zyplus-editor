@@ -151,6 +151,9 @@ jobs:
           cp target/aarch64-apple-darwin/release/zyplus-gpui target/release/zyplus-gpui
           SKIP_BUILD=1 SIGN_IDENTITY="${SIGN_IDENTITY:--}" ./scripts/bundle-macos.sh "$DIST"
 
+      - name: Verify macOS bundle
+        run: ./scripts/release/verify-macos-bundle.sh "$RUNNER_TEMP/dist/Zyplus.app"
+
       # The artifact that ships is a release build, which has no scripted-input
       # runner, so launch the real bundle: it must start, stay up and quit on
       # SIGTERM.
@@ -325,6 +328,13 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu-')
         run: ./scripts/release/make-linux-packages.sh "$VERSION" target/release/zyplus-gpui out
 
+      - name: Verify Linux packages
+        if: startsWith(matrix.os, 'ubuntu-')
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y desktop-file-utils appstream
+          ./scripts/release/verify-linux-packages.sh out/*.deb out/*.AppImage
+
       # Install the .deb for real, then launch it and the AppImage under Xvfb
       # with Mesa's software Vulkan. Each must stay up for 8 seconds.
       - name: Install and launch the packages
@@ -342,7 +352,7 @@ jobs:
           if kill -0 "$pid" 2>/dev/null; then echo "alive after 8s: $*"; kill "$pid"; exit 0; fi
           echo "exited early: $*"; cat "$TMPDIR/app.log"; exit 1
           SH
-          xvfb-run -a bash "$RUNNER_TEMP/launch.sh" /usr/bin/zyplus-gpui
+          xvfb-run -a bash "$RUNNER_TEMP/launch.sh" /usr/bin/zyplus
           APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a bash "$RUNNER_TEMP/launch.sh" ./out/*.AppImage
 
       # ---- Windows: Inno Setup installer --------------------------------
@@ -357,24 +367,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
           Get-ChildItem out
 
-      - name: Install and launch the installer
+      - name: Verify Windows installer
         if: startsWith(matrix.os, 'windows-')
         shell: pwsh
         run: |
-          $setup = (Get-ChildItem out\*-setup.exe).FullName
-          $dir = Join-Path $env:RUNNER_TEMP 'zyplus-install'
-          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
-          $exe = Join-Path $dir 'zyplus-gpui.exe'
-          if (-not (Test-Path $exe)) { throw "installed exe missing: $exe" }
-          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'smoke-home'
-          New-Item -ItemType Directory -Force $env:USERPROFILE | Out-Null
-          $app = Start-Process -FilePath $exe -PassThru -RedirectStandardError "$env:RUNNER_TEMP\app.err" -RedirectStandardOutput "$env:RUNNER_TEMP\app.out"
-          Start-Sleep -Seconds 8
-          if ($app.HasExited) { Get-Content "$env:RUNNER_TEMP\app.err"; throw "installed app exited early, code $($app.ExitCode)" }
-          Write-Host "alive after 8s"; Stop-Process -Id $app.Id
-          $un = Join-Path $dir 'unins000.exe'
-          Start-Process -FilePath $un -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          $setup = (Get-ChildItem out\*-setup.exe | Select-Object -First 1).FullName
+          $report = Join-Path $env:RUNNER_TEMP 'windows-verify\report.json'
+          ./scripts/release/verify-windows-install.ps1 -Installer $setup -ExpectedVersion $env:VERSION -Output $report
+
+      - name: Upload Windows verification report and logs on failure
+        if: ${{ startsWith(matrix.os, 'windows-') && failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-verify-logs
+          path: ${{ runner.temp }}/windows-verify
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload dry-run artifacts
         if: ${{ needs.release.outputs.dry_run == 'true' }}

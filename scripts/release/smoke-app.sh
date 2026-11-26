@@ -16,6 +16,9 @@ SECS="${2:-6}"
 ARCH=""
 if [ "${3:-}" = "--arch" ]; then ARCH="${4:?--arch needs a value}"; fi
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+"$SCRIPT_DIR/verify-macos-bundle.sh" "$APP"
+
 BIN="$APP/Contents/MacOS/zyplus-gpui"
 [ -x "$BIN" ] || { echo "smoke: executable not found: $BIN" >&2; exit 1; }
 
