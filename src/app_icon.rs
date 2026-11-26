@@ -9,6 +9,8 @@ use gpui::{AssetSource, Result, SharedString};
 const LOGO_SVG: &[u8] = include_bytes!("../assets/logo.svg");
 #[cfg(target_os = "macos")]
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+#[cfg(all(target_os = "macos", debug_assertions))]
+const ICON_DEV_PNG: &[u8] = include_bytes!("../assets/icon-dev.png");
 
 /// Embedded Hugeicons SVGs, exported by `scripts/export-gpui-icons.ts`.
 const ICONS: &[(&str, &[u8])] = &[
@@ -289,6 +291,30 @@ pub fn is_in_app_bundle(exe: &std::path::Path) -> bool {
     })
 }
 
+/// Choose the Dock icon bytes for an unbundled macOS run: debug builds show the
+/// visibly badged dev icon so `cargo run` is never confused with an installed
+/// release bundle.
+#[cfg_attr(not(all(target_os = "macos", debug_assertions)), allow(dead_code))]
+fn select_dock_icon<'a>(debug_assertions: bool, release: &'a [u8], dev: &'a [u8]) -> &'a [u8] {
+    if debug_assertions {
+        dev
+    } else {
+        release
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dock_icon_bytes() -> &'static [u8] {
+    #[cfg(debug_assertions)]
+    {
+        select_dock_icon(cfg!(debug_assertions), ICON_PNG, ICON_DEV_PNG)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        ICON_PNG
+    }
+}
+
 /// Replace the generic executable icon in the Dock and the app switcher. Only an
 /// unbundled run (`cargo run`) needs this: decoding the PNG into an NSImage costs
 /// several MB that a bundled app, which already has its `.icns`, never needs.
@@ -304,13 +330,15 @@ pub fn set_dock_icon() {
         return;
     }
 
+    let icon_png = dock_icon_bytes();
+
     // SAFETY: called on the main thread inside `Application::run`, with a
     // buffer that lives for the whole program; AppKit copies the bytes.
     unsafe {
         let data = NSData::dataWithBytes_length_(
             nil,
-            ICON_PNG.as_ptr() as *const std::ffi::c_void,
-            ICON_PNG.len() as u64,
+            icon_png.as_ptr() as *const std::ffi::c_void,
+            icon_png.len() as u64,
         );
         let image: id = <id as NSImage>::initWithData_(NSImage::alloc(nil), data);
         if image != nil {
@@ -335,7 +363,7 @@ pub fn icon(name: &str, size: f32) -> gpui::Svg {
 
 #[cfg(test)]
 mod bundle_tests {
-    use super::is_in_app_bundle;
+    use super::{is_in_app_bundle, select_dock_icon};
     use std::path::Path;
 
     #[test]
@@ -349,5 +377,22 @@ mod bundle_tests {
         assert!(!is_in_app_bundle(Path::new(
             "/opt/apps/zyplus.application/bin/zyplus"
         )));
+    }
+
+    #[test]
+    fn dock_icon_selection_uses_dev_variant_in_debug_builds_only() {
+        let release = b"release-icon";
+        let dev = b"dev-icon";
+        assert_eq!(select_dock_icon(true, release, dev), dev);
+        assert_eq!(select_dock_icon(false, release, dev), release);
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn debug_macos_dock_icon_is_distinct_png() {
+        let bytes = super::dock_icon_bytes();
+        assert_eq!(bytes, super::ICON_DEV_PNG);
+        assert_ne!(super::ICON_DEV_PNG, super::ICON_PNG);
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }
