@@ -3236,6 +3236,7 @@ impl Zyplus {
             .flex_row()
             .gap_1()
             .px_2()
+            .pt_2()
             .pb_2()
             .flex_shrink_0()
             .child(
@@ -3573,19 +3574,31 @@ impl Zyplus {
                     .child("Settings"),
             );
 
+        // The header sits on the window frame (it carries the drag area and the
+        // traffic lights); everything under it is one rounded panel.
         div()
             .flex()
             .flex_col()
             .w(px(264.0))
             .h_full()
             .flex_shrink_0()
-            .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar_bg)
             .child(header)
-            .child(actions_row)
-            .child(body)
-            .child(footer)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .ml(px(PANEL_GAP))
+                    .mr(px(PANEL_GAP / 2.0))
+                    .mb(px(PANEL_GAP))
+                    .overflow_hidden()
+                    .rounded(px(PANEL_RADIUS))
+                    .bg(theme.bg)
+                    .child(actions_row)
+                    .child(body)
+                    .child(footer),
+            )
     }
 
     fn render_tab_bar(
@@ -3753,9 +3766,6 @@ impl Zyplus {
             .when(chrome.os == platform::Os::Mac, |el| {
                 el.window_control_area(WindowControlArea::Drag)
             })
-            .bg(theme.surface)
-            .border_b_1()
-            .border_color(theme.border)
             .child(
                 div()
                     .flex()
@@ -5590,6 +5600,46 @@ fn mode_icon(mode: &str) -> &'static str {
     }
 }
 
+/// Corner radius of the sidebar and editor panels, and the gap between them and
+/// the window edge.
+const PANEL_RADIUS: f32 = 14.0;
+const PANEL_GAP: f32 = 8.0;
+
+/// The editor panel: `content` on a rounded card floating over the window frame.
+///
+/// gpui clips `overflow_hidden` to a rectangle, so children that paint their
+/// own square background (editor, toolbars, status bar) would poke out of the
+/// rounded corners. A frame-coloured border ring on an oversized absolute
+/// element, clipped to the card, repaints exactly the area outside the arc.
+fn rounded_panel(card: Rgba, frame: Rgba, left_gap: f32, content: Div) -> Div {
+    const RING: f32 = 24.0;
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .ml(px(left_gap))
+        .mr(px(PANEL_GAP))
+        .mb(px(PANEL_GAP))
+        .overflow_hidden()
+        .rounded(px(PANEL_RADIUS))
+        .bg(card)
+        .child(content)
+        .child(
+            div()
+                .absolute()
+                .top(px(-RING))
+                .left(px(-RING))
+                .right(px(-RING))
+                .bottom(px(-RING))
+                .border(px(RING))
+                .border_color(frame)
+                .rounded(px(PANEL_RADIUS + RING)),
+        )
+}
+
 /// A square icon-only control (tab bar, sidebar header, find bar). The glyph
 /// carries its own colour, so callers pick it per state.
 fn icon_button(theme: &Theme, id: &'static str, glyph: gpui::Svg, size: f32) -> Stateful<Div> {
@@ -5820,6 +5870,7 @@ impl Zyplus {
             window.set_window_title(&title);
         }
 
+        let sidebar_visible = !self.sidebar_collapsed;
         let sidebar = if self.sidebar_collapsed {
             None
         } else {
@@ -5867,7 +5918,7 @@ impl Zyplus {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.bg)
+            .bg(theme.sidebar_bg)
             .text_color(theme.fg)
             .text_size(px(13.0));
         // While the Welcome screen is up, the app actions are not bound: they
@@ -5924,7 +5975,16 @@ impl Zyplus {
                             .min_w(px(0.0))
                             .min_h(px(0.0))
                             .child(tab_bar)
-                            .child(body),
+                            .child(rounded_panel(
+                                theme.bg,
+                                theme.sidebar_bg,
+                                if sidebar_visible {
+                                    PANEL_GAP / 2.0
+                                } else {
+                                    PANEL_GAP
+                                },
+                                body,
+                            )),
                     ),
             )
             .children(error_banner)
