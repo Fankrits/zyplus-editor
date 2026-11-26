@@ -35,7 +35,8 @@ pub struct Session {
     pub autosave: bool,
     /// Folders open in the sidebar, roots included.
     pub open_folders: Vec<String>,
-    /// A [`crate::theme::THEMES`] id; "system" follows the OS appearance.
+    /// A [`crate::theme::THEMES`] id; defaults to "glass" on fresh installs,
+    /// while "system" follows the OS appearance with opaque chrome.
     pub theme: String,
     /// Built-in extensions the user turned off (ids: json, csv, chart, codefiles).
     pub disabled_extensions: Vec<String>,

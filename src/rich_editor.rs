@@ -3535,7 +3535,7 @@ impl Render for RichEditor {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(theme.bg)
+            .when(!theme.glass, |el| el.bg(theme.bg))
             .text_size(px(BODY_SIZE))
             .line_height(px(BODY_LH))
             .text_color(theme.fg)

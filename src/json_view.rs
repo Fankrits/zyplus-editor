@@ -1999,6 +1999,10 @@ impl JsonView {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.surface)
+            .when(theme.glass, |el| {
+                el.rounded_tl(px(crate::window_chrome::PANEL_RADIUS))
+                    .rounded_tr(px(crate::window_chrome::PANEL_RADIUS))
+            })
             .child(
                 button(theme, "json-format", "Format", false)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.format_doc(cx))),
@@ -2458,7 +2462,7 @@ impl Render for JsonView {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(theme.bg)
+            .when(!theme.glass, |el| el.bg(theme.bg))
             .text_color(theme.fg)
             .child(toolbar)
             .when_some(banner, |el, banner| el.child(banner))

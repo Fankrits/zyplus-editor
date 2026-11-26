@@ -514,6 +514,10 @@ struct Zyplus {
     error: Option<SharedString>,
     focus_placed: bool,
     theme_name: String,
+    /// Cached `WAYLAND_DISPLAY` on Linux so we do not query the environment every frame.
+    wayland_display: Option<String>,
+    /// Last backdrop appearance sent to `window.set_background_appearance`.
+    window_background: Option<gpui::WindowBackgroundAppearance>,
     autosave: bool,
     autosave_tick: u64,
     find: Option<FindState>,
@@ -718,6 +722,30 @@ fn live_name_error(typed: &str) -> Option<String> {
     }
 }
 
+/// Picks the initial theme id: a valid stored session theme wins, otherwise
+/// fresh installs default to `theme::DEFAULT_THEME` ("glass").
+fn initial_theme_name(stored_theme: Option<&str>) -> String {
+    match stored_theme {
+        Some(id) if theme::THEMES.iter().any(|option| option.id == id) => id.to_string(),
+        _ => theme::DEFAULT_THEME.to_string(),
+    }
+}
+
+/// Subtitle for Settings → Theme, naming the active OS backdrop blur mechanism.
+fn theme_picker_description(os: platform::Os) -> &'static str {
+    match os {
+        platform::Os::Mac => {
+            "Choose how Zyplus looks. Glass follows your OS appearance with vibrancy / background blur; System follows it opaque."
+        }
+        platform::Os::Windows => {
+            "Choose how Zyplus looks. Glass follows your OS appearance with Acrylic blur; System follows it opaque."
+        }
+        platform::Os::Linux => {
+            "Choose how Zyplus looks. Glass follows your OS appearance with compositor blur on Wayland (KDE blur protocol; opaque on X11); System follows it opaque."
+        }
+    }
+}
+
 /// The label for "reveal this path in the OS file browser".
 fn reveal_label() -> &'static str {
     reveal_label_for(platform::Os::current())
@@ -835,7 +863,9 @@ impl Zyplus {
             default_folder: None,
             error: None,
             focus_placed: false,
-            theme_name: "system".to_string(),
+            theme_name: initial_theme_name(None),
+            wayland_display: window_chrome::wayland_display_env(platform::Os::current()),
+            window_background: None,
             autosave: false,
             autosave_tick: 0,
             find: None,
@@ -884,9 +914,7 @@ impl Zyplus {
         let mut restored = false;
         if let Some(stored) = stored {
             let had_content = !stored.roots.is_empty() || !stored.tabs.is_empty();
-            if theme::THEMES.iter().any(|option| option.id == stored.theme) {
-                this.theme_name = stored.theme;
-            }
+            this.theme_name = initial_theme_name(Some(&stored.theme));
             this.autosave = stored.autosave;
             this.sidebar_collapsed = stored.sidebar_collapsed;
             this.default_folder = stored.default_folder;
@@ -3594,7 +3622,7 @@ impl Zyplus {
                     .mb(px(PANEL_GAP))
                     .overflow_hidden()
                     .rounded(px(PANEL_RADIUS))
-                    .bg(theme.bg)
+                    .bg(theme.sidebar_panel_bg)
                     .child(actions_row)
                     .child(body)
                     .child(footer),
@@ -4022,6 +4050,9 @@ impl Zyplus {
                 .px_3()
                 .py_2()
                 .bg(theme.surface)
+                .when(theme.glass, |el| {
+                    el.rounded_tl(px(PANEL_RADIUS)).rounded_tr(px(PANEL_RADIUS))
+                })
                 .border_b_1()
                 .border_color(theme.border)
                 .child(first_row)
@@ -4065,6 +4096,9 @@ impl Zyplus {
             .flex_shrink_0()
             .px_3()
             .bg(theme.surface)
+            .when(theme.glass, |el| {
+                el.rounded_bl(px(PANEL_RADIUS)).rounded_br(px(PANEL_RADIUS))
+            })
             .border_t_1()
             .border_color(theme.border)
             .text_size(px(11.0))
@@ -4114,7 +4148,7 @@ impl Zyplus {
                 .items_center()
                 .justify_center()
                 .gap_1()
-                .bg(theme.bg)
+                .when(!theme.glass, |el| el.bg(theme.bg))
                 .child(
                     div()
                         .text_size(px(14.0))
@@ -4874,7 +4908,7 @@ impl Zyplus {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(theme.muted)
-                                .child("Choose how Zyplus looks. System follows your OS setting."),
+                                .child(theme_picker_description(platform::Os::current())),
                         ),
                 );
                 for (group, cards) in groups {
@@ -5390,7 +5424,7 @@ fn theme_card(
             let hover = theme.hover;
             el.hover(move |style| style.bg(hover))
         })
-        .child(theme_preview(theme, id == "system", swatch))
+        .child(theme_preview(theme, id, swatch))
         .child(
             div()
                 .flex()
@@ -5427,17 +5461,10 @@ fn theme_card(
 }
 
 /// A miniature app window: sidebar strip on the left, a heading bar in the accent
-/// colour and three text lines on the right. "System" shows a light half and a dark half.
-fn theme_preview(theme: &Theme, system: bool, swatch: [u32; 3]) -> Div {
+/// colour and three text lines on the right. "System" and "Glass" show a light half
+/// and a dark half; "Glass" shows a frosted tinted frame with an opaque document card.
+fn theme_preview(theme: &Theme, id: &str, swatch: [u32; 3]) -> Div {
     let [bg, surface, accent] = swatch.map(rgb);
-    let halves: Vec<(Rgba, Rgba, Rgba)> = if system {
-        vec![
-            (rgb(0xffffff), rgb(0xe4e4e7), rgb(0x006fee)),
-            (rgb(0x18181b), rgb(0x3f3f46), rgb(0x63b3ff)),
-        ]
-    } else {
-        vec![(bg, surface, accent)]
-    };
     let mut window = div()
         .flex()
         .flex_row()
@@ -5447,6 +5474,90 @@ fn theme_preview(theme: &Theme, system: bool, swatch: [u32; 3]) -> Div {
         .rounded(px(7.0))
         .border_1()
         .border_color(theme.border);
+    if id == "glass" {
+        // Light frosted half (swatch[0]) and dark frosted half (swatch[1]),
+        // each with a semi-translucent sidebar strip and an opaque document card.
+        let halves = [
+            (
+                bg,
+                Rgba {
+                    a: 0.72,
+                    ..rgb(0xffffff)
+                },
+                rgb(0xffffff),
+                rgb(0xe4e4e7),
+                accent,
+            ),
+            (
+                surface,
+                Rgba {
+                    a: 0.72,
+                    ..rgb(0x060607)
+                },
+                rgb(0x18181b),
+                rgb(0x3f3f46),
+                rgb(0x63b3ff),
+            ),
+        ];
+        for (frame, sidebar, card, line_color, bar) in halves {
+            let line = |width: f32| {
+                div()
+                    .w(gpui::relative(width))
+                    .h(px(3.0))
+                    .rounded(px(2.0))
+                    .bg(line_color)
+            };
+            window = window.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .gap_1()
+                    .p_1p5()
+                    .bg(frame)
+                    .child(
+                        div()
+                            .w(gpui::relative(0.28))
+                            .h_full()
+                            .rounded(px(3.0))
+                            .bg(sidebar),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .gap_1()
+                            .p_1()
+                            .rounded(px(4.0))
+                            .bg(card)
+                            .child(
+                                div()
+                                    .w(gpui::relative(0.55))
+                                    .h(px(4.0))
+                                    .rounded(px(2.0))
+                                    .bg(bar),
+                            )
+                            .child(line(1.0))
+                            .child(line(0.85))
+                            .child(line(0.6)),
+                    ),
+            );
+        }
+        return window;
+    }
+    let halves: Vec<(Rgba, Rgba, Rgba)> = if id == "system" {
+        vec![
+            (rgb(0xffffff), rgb(0xe4e4e7), rgb(0x006fee)),
+            (rgb(0x18181b), rgb(0x3f3f46), rgb(0x63b3ff)),
+        ]
+    } else {
+        vec![(bg, surface, accent)]
+    };
     for (background, strip, bar) in halves {
         let line = |width: f32| {
             div()
@@ -5602,16 +5713,19 @@ fn mode_icon(mode: &str) -> &'static str {
 
 /// Corner radius of the sidebar and editor panels, and the gap between them and
 /// the window edge.
-const PANEL_RADIUS: f32 = 14.0;
+const PANEL_RADIUS: f32 = window_chrome::PANEL_RADIUS;
 const PANEL_GAP: f32 = 8.0;
 
 /// The editor panel: `content` on a rounded card floating over the window frame.
 ///
-/// gpui clips `overflow_hidden` to a rectangle, so children that paint their
-/// own square background (editor, toolbars, status bar) would poke out of the
-/// rounded corners. A frame-coloured border ring on an oversized absolute
-/// element, clipped to the card, repaints exactly the area outside the arc.
-fn rounded_panel(card: Rgba, frame: Rgba, left_gap: f32, content: Div) -> Div {
+/// gpui clips `overflow_hidden` to a rectangle, so on opaque themes a
+/// frame-coloured border ring on an oversized absolute element, clipped to the
+/// card, repaints the exact area outside the arc. On Glass, `frame` is
+/// translucent, so painting a ring over opaque child corners (or over the
+/// translucent frame itself) would bleed or double-composite; instead we omit
+/// the ring and keep every child that touches a panel corner rounded or
+/// transparent so `card`'s own rounded background forms the clean arc.
+fn rounded_panel(card: Rgba, frame: Rgba, glass: bool, left_gap: f32, content: Div) -> Div {
     const RING: f32 = 24.0;
     div()
         .relative()
@@ -5627,17 +5741,19 @@ fn rounded_panel(card: Rgba, frame: Rgba, left_gap: f32, content: Div) -> Div {
         .rounded(px(PANEL_RADIUS))
         .bg(card)
         .child(content)
-        .child(
-            div()
-                .absolute()
-                .top(px(-RING))
-                .left(px(-RING))
-                .right(px(-RING))
-                .bottom(px(-RING))
-                .border(px(RING))
-                .border_color(frame)
-                .rounded(px(PANEL_RADIUS + RING)),
-        )
+        .when(!glass, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(-RING))
+                    .left(px(-RING))
+                    .right(px(-RING))
+                    .bottom(px(-RING))
+                    .border(px(RING))
+                    .border_color(frame)
+                    .rounded(px(PANEL_RADIUS + RING)),
+            )
+        })
 }
 
 /// A square icon-only control (tab bar, sidebar header, find bar). The glyph
@@ -5830,8 +5946,22 @@ impl Zyplus {
                 window.focus(&viewer.focus);
             }
         }
-        let theme = self.theme(window);
+        let raw_theme = self.theme(window);
         let chrome = window_chrome::chrome_for_window(window);
+        let backdrop = window_chrome::window_background_for(
+            chrome.os,
+            self.wayland_display.as_deref(),
+            &raw_theme,
+        );
+        if self.window_background != Some(backdrop) {
+            window.set_background_appearance(backdrop);
+            self.window_background = Some(backdrop);
+        }
+        let theme = if backdrop == gpui::WindowBackgroundAppearance::Blurred {
+            raw_theme
+        } else {
+            raw_theme.into_opaque_chrome()
+        };
         window_chrome::apply_client_inset(window, &chrome);
         let welcome_up = self.welcome;
 
@@ -5918,9 +6048,18 @@ impl Zyplus {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.sidebar_bg)
+            .bg(theme.frame_bg)
             .text_color(theme.fg)
             .text_size(px(13.0));
+        let root = if chrome.draw_resize_edges && theme.glass {
+            window_chrome::round_csd_corners(
+                root,
+                chrome.tiling,
+                px(window_chrome::CSD_CORNER_RADIUS),
+            )
+        } else {
+            root
+        };
         // While the Welcome screen is up, the app actions are not bound: they
         // would act on the hidden shell (Cmd-, opened Settings underneath it).
         let root = if welcome_up {
@@ -5977,7 +6116,8 @@ impl Zyplus {
                             .child(tab_bar)
                             .child(rounded_panel(
                                 theme.bg,
-                                theme.sidebar_bg,
+                                theme.frame_bg,
+                                theme.glass,
                                 if sidebar_visible {
                                     PANEL_GAP / 2.0
                                 } else {
@@ -6750,5 +6890,25 @@ mod window_chrome_integration_tests {
         let menus = app_menus();
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
         assert_eq!(names, ["Zyplus", "File", "Edit", "View", "Window"]);
+    }
+
+    #[test]
+    fn initial_theme_defaults_to_glass_and_preserves_valid_stored_theme() {
+        assert_eq!(initial_theme_name(None), "glass");
+        assert_eq!(initial_theme_name(Some("")), "glass");
+        assert_eq!(initial_theme_name(Some("unknown-theme")), "glass");
+        assert_eq!(initial_theme_name(Some("system")), "system");
+        assert_eq!(initial_theme_name(Some("dark")), "dark");
+        assert_eq!(initial_theme_name(Some("glass")), "glass");
+        assert_eq!(initial_theme_name(Some("mocha")), "mocha");
+    }
+
+    #[test]
+    fn theme_picker_description_names_platform_blur_mechanism() {
+        assert!(theme_picker_description(platform::Os::Mac).contains("vibrancy / background blur"));
+        assert!(theme_picker_description(platform::Os::Windows).contains("Acrylic"));
+        let linux = theme_picker_description(platform::Os::Linux);
+        assert!(linux.contains("compositor blur"));
+        assert!(linux.contains("KDE blur protocol"));
     }
 }

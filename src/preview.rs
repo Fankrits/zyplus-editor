@@ -557,7 +557,7 @@ pub fn render_preview(
         .flex_1()
         .min_h(px(0.0))
         .overflow_y_scroll()
-        .bg(theme.bg)
+        .when(!theme.glass, |el| el.bg(theme.bg))
         .text_size(px(14.0))
         .text_color(theme.fg)
         .child(

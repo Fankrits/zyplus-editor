@@ -1007,6 +1007,10 @@ impl CsvView {
             .gap_1()
             .px_2()
             .bg(theme.sidebar_bg)
+            .when(theme.glass, |el| {
+                el.rounded_tl(px(crate::window_chrome::PANEL_RADIUS))
+                    .rounded_tr(px(crate::window_chrome::PANEL_RADIUS))
+            })
             .border_b_1()
             .border_color(theme.border)
             .child(self.tool_button(
@@ -1320,7 +1324,7 @@ impl Render for CsvView {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(theme.bg)
+            .when(!theme.glass, |el| el.bg(theme.bg))
             .text_color(theme.fg)
             .text_size(px(FONT_SIZE))
             .font_family(mono_font())

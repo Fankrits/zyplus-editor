@@ -1845,7 +1845,7 @@ impl Render for Editor {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(theme.bg)
+            .when(self.single_line || !theme.glass, |el| el.bg(theme.bg))
             .text_size(px(FONT_SIZE))
             .line_height(px(LINE_HEIGHT))
             .font_family(mono_font())

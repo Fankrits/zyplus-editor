@@ -30,8 +30,8 @@ use crate::theme::Theme;
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, size, AnyElement, Bounds, CursorStyle, Decorations,
     Div, HitboxBehavior, Hsla, MouseButton, Pixels, Point, ResizeEdge, Rgba, SharedString, Size,
-    Tiling, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowControls,
-    WindowDecorations, WindowOptions,
+    Tiling, TitlebarOptions, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowControls, WindowDecorations, WindowOptions,
 };
 
 /// Space the macOS traffic lights take at the top-left of the window.
@@ -51,6 +51,9 @@ pub const DEFAULT_WINDOW_WIDTH: f32 = 1180.0;
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 pub const MIN_WINDOW_WIDTH: f32 = 560.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 360.0;
+
+/// Corner radius of the sidebar and document panels.
+pub const PANEL_RADIUS: f32 = 14.0;
 
 /// Linux client-side decoration frame geometry (matching gpui's `window_shadow`
 /// example).
@@ -309,6 +312,45 @@ pub fn preferred_linux_decorations(
     }
 }
 
+/// Reads `WAYLAND_DISPLAY` on Linux (always `None` on macOS and Windows).
+pub fn wayland_display_env(os: Os) -> Option<String> {
+    (os == Os::Linux)
+        .then(|| std::env::var("WAYLAND_DISPLAY").ok())
+        .flatten()
+}
+
+/// Whether the platform can blur behind a translucent window in gpui 0.2.2.
+///
+/// - **macOS**: always supported (`NSVisualEffectView` / CGS background blur).
+/// - **Windows**: always supported (Acrylic via `ACCENT_ENABLE_ACRYLICBLURBEHIND`;
+///   Mica is not exposed by gpui 0.2.2).
+/// - **Linux**: only on Wayland (`WAYLAND_DISPLAY` set), where gpui uses the
+///   KDE blur protocol (`org_kde_kwin_blur_manager`) when advertised by the
+///   compositor. X11 has no blur support in gpui 0.2.2 and degrades to opaque.
+///   gpui's public API does not expose whether a Wayland compositor actually
+///   advertised the blur protocol.
+pub fn supports_window_blur(os: Os, wayland_display: Option<&str>) -> bool {
+    match os {
+        Os::Mac | Os::Windows => true,
+        Os::Linux => wayland_display.is_some_and(|v| !v.trim().is_empty()),
+    }
+}
+
+/// Decides the [`WindowBackgroundAppearance`] for `theme` on `os` given
+/// whether `WAYLAND_DISPLAY` is set. Non-glass themes are always opaque; Glass
+/// degrades to opaque where blur is unavailable (e.g. Linux X11).
+pub fn window_background_for(
+    os: Os,
+    wayland_display: Option<&str>,
+    theme: &Theme,
+) -> WindowBackgroundAppearance {
+    if theme.glass && supports_window_blur(os, wayland_display) {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    }
+}
+
 /// Pure [`WindowOptions`] builder with explicit environment inputs for testing.
 pub fn window_options_with_env(
     os: Os,
@@ -323,10 +365,13 @@ pub fn window_options_with_env(
         )),
         Os::Mac | Os::Windows => None,
     };
+    let default_theme = Theme::for_name(crate::theme::DEFAULT_THEME, WindowAppearance::Light);
+    let window_background = window_background_for(os, wayland_display, &default_theme);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(titlebar_options(os)),
         app_id: Some(APP_ID.to_string()),
+        window_background,
         window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
         window_decorations,
         ..Default::default()
@@ -335,9 +380,7 @@ pub fn window_options_with_env(
 
 /// Builds [`WindowOptions`] for the main window on `os`.
 pub fn main_window_options(os: Os, bounds: Bounds<Pixels>) -> WindowOptions {
-    let wayland_display = (os == Os::Linux)
-        .then(|| std::env::var("WAYLAND_DISPLAY").ok())
-        .flatten();
+    let wayland_display = wayland_display_env(os);
     let xdg_current_desktop = (os == Os::Linux)
         .then(|| std::env::var("XDG_CURRENT_DESKTOP").ok())
         .flatten();
@@ -481,8 +524,11 @@ pub fn window_controls(
     let is_maximized = chrome.is_maximized;
     let native_hit_test = chrome.native_hit_test_controls;
     let fg = theme.fg;
-    let hover = theme.hover;
-    let active_bg = theme.border;
+    let (hover, active_bg) = if theme.glass {
+        (Rgba { a: 0.10, ..fg }, Rgba { a: 0.16, ..fg })
+    } else {
+        (theme.hover, theme.border)
+    };
     let close_hover = theme.danger;
     let close_active = darken(theme.danger, 0.85);
     let mut on_close = Some(on_close);
@@ -569,6 +615,14 @@ pub fn window_controls(
     Some(row)
 }
 
+/// Rounds only the untiled corners of a Linux CSD container.
+pub fn round_csd_corners(el: Div, tiling: Tiling, radius: Pixels) -> Div {
+    el.when(!(tiling.top || tiling.left), |el| el.rounded_tl(radius))
+        .when(!(tiling.top || tiling.right), |el| el.rounded_tr(radius))
+        .when(!(tiling.bottom || tiling.left), |el| el.rounded_bl(radius))
+        .when(!(tiling.bottom || tiling.right), |el| el.rounded_br(radius))
+}
+
 /// Wraps the root shell element with Linux client-side resize edges, drop
 /// shadow, border, and rounded corners when `chrome.draw_resize_edges` is true.
 /// Returns `content` untouched on macOS, Windows, and Linux server-side
@@ -582,7 +636,14 @@ pub fn decorate_window(content: AnyElement, chrome: &Chrome, theme: &Theme) -> A
     let rounding = px(CSD_CORNER_RADIUS);
     let border_size = px(CSD_BORDER_WIDTH);
     let tiling = chrome.tiling;
-    let border_color = theme.border;
+    let border_color = if theme.glass {
+        Rgba {
+            a: 0.22,
+            ..theme.fg
+        }
+    } else {
+        theme.border
+    };
 
     div()
         .id("window-csd-backdrop")
@@ -614,40 +675,36 @@ pub fn decorate_window(content: AnyElement, chrome: &Chrome, theme: &Theme) -> A
             }
         })
         .child(
-            div()
-                .cursor(CursorStyle::Arrow)
-                .size_full()
-                .overflow_hidden()
-                .border_color(border_color)
-                .when(!(tiling.top || tiling.left), |el| el.rounded_tl(rounding))
-                .when(!(tiling.top || tiling.right), |el| el.rounded_tr(rounding))
-                .when(!(tiling.bottom || tiling.left), |el| {
-                    el.rounded_bl(rounding)
-                })
-                .when(!(tiling.bottom || tiling.right), |el| {
-                    el.rounded_br(rounding)
-                })
-                .when(!tiling.top, |el| el.border_t(border_size))
-                .when(!tiling.bottom, |el| el.border_b(border_size))
-                .when(!tiling.left, |el| el.border_l(border_size))
-                .when(!tiling.right, |el| el.border_r(border_size))
-                .when(!tiling.is_tiled(), |el| {
-                    el.shadow(vec![gpui::BoxShadow {
-                        color: Hsla {
-                            h: 0.0,
-                            s: 0.0,
-                            l: 0.0,
-                            a: 0.35,
-                        },
-                        blur_radius: shadow_size / 2.0,
-                        spread_radius: px(0.0),
-                        offset: point(px(0.0), px(0.0)),
-                    }])
-                })
-                .on_mouse_move(|_e, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(content),
+            round_csd_corners(
+                div()
+                    .cursor(CursorStyle::Arrow)
+                    .size_full()
+                    .overflow_hidden()
+                    .border_color(border_color),
+                tiling,
+                rounding,
+            )
+            .when(!tiling.top, |el| el.border_t(border_size))
+            .when(!tiling.bottom, |el| el.border_b(border_size))
+            .when(!tiling.left, |el| el.border_l(border_size))
+            .when(!tiling.right, |el| el.border_r(border_size))
+            .when(!tiling.is_tiled(), |el| {
+                el.shadow(vec![gpui::BoxShadow {
+                    color: Hsla {
+                        h: 0.0,
+                        s: 0.0,
+                        l: 0.0,
+                        a: 0.35,
+                    },
+                    blur_radius: shadow_size / 2.0,
+                    spread_radius: px(0.0),
+                    offset: point(px(0.0), px(0.0)),
+                }])
+            })
+            .on_mouse_move(|_e, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(content),
         )
         .into_any_element()
 }
@@ -896,6 +953,7 @@ mod tests {
         );
         assert_eq!(mac.app_id.as_deref(), Some(APP_ID));
         assert_eq!(mac.window_decorations, None);
+        assert_eq!(mac.window_background, WindowBackgroundAppearance::Blurred);
 
         let win = window_options_with_env(Os::Windows, bounds, None, None);
         let win_tb = win.titlebar.expect("windows titlebar");
@@ -903,6 +961,7 @@ mod tests {
         assert_eq!(win_tb.traffic_light_position, None);
         assert_eq!(win.app_id.as_deref(), Some(APP_ID));
         assert_eq!(win.window_decorations, None);
+        assert_eq!(win.window_background, WindowBackgroundAppearance::Blurred);
 
         let kde_wayland =
             window_options_with_env(Os::Linux, bounds, Some("wayland-0"), Some("KDE"));
@@ -915,11 +974,19 @@ mod tests {
             kde_wayland.window_decorations,
             Some(WindowDecorations::Server)
         );
+        assert_eq!(
+            kde_wayland.window_background,
+            WindowBackgroundAppearance::Blurred
+        );
 
         let gnome_x11 = window_options_with_env(Os::Linux, bounds, None, Some("ubuntu:GNOME"));
         assert_eq!(
             gnome_x11.window_decorations,
             Some(WindowDecorations::Server)
+        );
+        assert_eq!(
+            gnome_x11.window_background,
+            WindowBackgroundAppearance::Opaque
         );
 
         let gnome_wayland =
@@ -927,6 +994,57 @@ mod tests {
         assert_eq!(
             gnome_wayland.window_decorations,
             Some(WindowDecorations::Client)
+        );
+        assert_eq!(
+            gnome_wayland.window_background,
+            WindowBackgroundAppearance::Blurred
+        );
+    }
+
+    #[test]
+    fn window_background_uses_blur_only_for_glass_on_supported_platforms() {
+        let glass_light = Theme::for_name("glass", WindowAppearance::Light);
+        let glass_dark = Theme::for_name("glass", WindowAppearance::Dark);
+        let opaque = Theme::for_name("system", WindowAppearance::Dark);
+
+        // macOS and Windows always blur for Glass, regardless of WAYLAND_DISPLAY.
+        for os in [Os::Mac, Os::Windows] {
+            assert!(supports_window_blur(os, None));
+            assert_eq!(
+                window_background_for(os, None, &glass_light),
+                WindowBackgroundAppearance::Blurred
+            );
+            assert_eq!(
+                window_background_for(os, None, &glass_dark),
+                WindowBackgroundAppearance::Blurred
+            );
+            assert_eq!(
+                window_background_for(os, None, &opaque),
+                WindowBackgroundAppearance::Opaque
+            );
+        }
+
+        // Linux Wayland requests blur for Glass; X11 (missing or blank WAYLAND_DISPLAY) degrades to Opaque.
+        assert!(supports_window_blur(Os::Linux, Some("wayland-0")));
+        assert!(!supports_window_blur(Os::Linux, None));
+        assert!(!supports_window_blur(Os::Linux, Some("")));
+        assert!(!supports_window_blur(Os::Linux, Some("   ")));
+
+        assert_eq!(
+            window_background_for(Os::Linux, Some("wayland-0"), &glass_light),
+            WindowBackgroundAppearance::Blurred
+        );
+        assert_eq!(
+            window_background_for(Os::Linux, Some("wayland-0"), &opaque),
+            WindowBackgroundAppearance::Opaque
+        );
+        assert_eq!(
+            window_background_for(Os::Linux, None, &glass_light),
+            WindowBackgroundAppearance::Opaque
+        );
+        assert_eq!(
+            window_background_for(Os::Linux, Some(""), &glass_dark),
+            WindowBackgroundAppearance::Opaque
         );
     }
 
