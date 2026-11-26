@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+appdir=$(dirname "$(readlink -f "$0")")
+exec "$appdir/usr/bin/zyplus" "$@"

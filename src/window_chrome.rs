@@ -39,9 +39,9 @@ pub const MAC_TRAFFIC_LIGHT_INSET: f32 = 84.0;
 pub const MAC_TRAFFIC_LIGHT_X: f32 = 16.0;
 pub const MAC_TRAFFIC_LIGHT_Y: f32 = 15.0;
 
-/// Desktop application identifier matching `StartupWMClass` in
-/// `packaging/linux/zyplus.desktop`.
-pub const APP_ID: &str = "zyplus-gpui";
+/// Desktop application identifier (`StartupWMClass` on X11 and `xdg_toplevel`
+/// `app_id` on Wayland), matching `packaging/linux/zyplus.desktop`.
+pub const APP_ID: &str = "zyplus";
 
 /// Height of the sidebar header, tab bar, and fullscreen top bar.
 pub const TOP_BAR_HEIGHT: f32 = 44.0;
@@ -909,6 +909,7 @@ mod tests {
         let kde_tb = kde_wayland.titlebar.expect("linux titlebar");
         assert!(!kde_tb.appears_transparent);
         assert_eq!(kde_tb.traffic_light_position, None);
+        assert_eq!(APP_ID, "zyplus");
         assert_eq!(kde_wayland.app_id.as_deref(), Some(APP_ID));
         assert_eq!(
             kde_wayland.window_decorations,

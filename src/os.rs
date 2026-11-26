@@ -1725,11 +1725,41 @@ mod default_app_platform_tests {
             .lines()
             .find(|l| l.starts_with("MimeType="))
             .expect("MimeType line");
+        assert!(line.ends_with(';'), "MimeType must end with ';': {line}");
+        let mimes: Vec<&str> = line
+            .strip_prefix("MimeType=")
+            .unwrap()
+            .split(';')
+            .filter(|m| !m.is_empty())
+            .collect();
         for u in [uti::MARKDOWN, uti::CSV, uti::JSON] {
             let mime = mime_for_uti(u).unwrap();
-            assert!(line.contains(mime), "{mime} missing from {line}");
+            assert_ne!(
+                mime, "inode/directory",
+                "default-app claims must never hijack the directory/file-manager role"
+            );
+            assert!(mimes.contains(&mime), "{mime} missing from {line}");
         }
-        assert!(desktop.contains(&format!("StartupWMClass={}", "zyplus-gpui")));
+        assert!(
+            mimes.contains(&"inode/directory"),
+            "inode/directory missing from {line}"
+        );
+        // Folder MIME is for "Open With", never claimed via xdg-mime default.
+        assert_eq!(mime_for_uti("public.folder"), None);
+        assert_eq!(mime_for_uti("inode/directory"), None);
+        assert!(desktop.lines().any(|l| l == "Exec=zyplus %F"));
+        assert!(desktop.lines().any(|l| l == "Icon=zyplus"));
+        assert!(desktop.lines().any(|l| l == "StartupNotify=true"));
+        assert!(desktop
+            .lines()
+            .any(|l| l == format!("StartupWMClass={}", crate::window_chrome::APP_ID)));
+        for key in ["Categories=", "Keywords="] {
+            let val = desktop
+                .lines()
+                .find(|l| l.starts_with(key))
+                .unwrap_or_else(|| panic!("{key} line missing"));
+            assert!(val.ends_with(';'), "{key} must end with ';': {val}");
+        }
     }
 
     #[test]
