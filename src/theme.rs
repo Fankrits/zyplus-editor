@@ -13,16 +13,18 @@ pub const DEFAULT_GLASS: bool = true;
 /// Translucent chrome alphas when Glass is enabled.
 ///
 /// - On macOS 26+ with native Liquid Glass (`NSGlassEffectView`), light
-///   palettes use a whisper-light `0.10` wash so the native glass material
-///   shines through, while dark palettes lay a deep `0.82` wash of `sidebar_bg`
-///   over the glass so light text stays legible over bright wallpapers.
+///   palettes lay a `0.80` wash of `sidebar_bg` so dark text stays legible even
+///   when the content behind the window is dark (a `0.10` wash measured 1.2:1
+///   for muted text over a dark backdrop), while dark palettes lay a deep
+///   `0.82` wash over the glass so light text stays legible over bright
+///   wallpapers.
 /// - On Windows (Acrylic), Linux Wayland (KDE blur), and macOS < 26
 ///   (`NSVisualEffectView`), gpui 0.2.2 cannot adjust the OS blur radius, so
 ///   the frostier `0.82` / `0.84` tint controls how opaque the chrome reads.
 /// - Sidebar hover and selected row fills over glass use translucent `fg`
 ///   tints so rows stay legible without reading as opaque grey blocks.
 pub const GLASS_NATIVE_FRAME_ALPHA_DARK: f32 = 0.82;
-pub const GLASS_NATIVE_FRAME_ALPHA_LIGHT: f32 = 0.10;
+pub const GLASS_NATIVE_FRAME_ALPHA_LIGHT: f32 = 0.80;
 pub const GLASS_FRAME_ALPHA_DARK: f32 = 0.82;
 pub const GLASS_FRAME_ALPHA_LIGHT: f32 = 0.84;
 pub const GLASS_SIDEBAR_HOVER_ALPHA: f32 = 0.045;
@@ -445,7 +447,7 @@ impl Theme {
     /// Applies or clears translucent window chrome for this palette.
     ///
     /// When `native` is true (macOS 26+ `NSGlassEffectView`), light palettes
-    /// use [`GLASS_NATIVE_FRAME_ALPHA_LIGHT`] (`0.10`) so native Liquid Glass
+    /// use [`GLASS_NATIVE_FRAME_ALPHA_LIGHT`] (`0.80`) so the wash stays legible over native Liquid Glass
     /// dominates, while dark palettes use [`GLASS_NATIVE_FRAME_ALPHA_DARK`]
     /// (`0.82`). Otherwise (`Blurred` on Windows, Linux Wayland, macOS < 26)
     /// [`GLASS_FRAME_ALPHA_LIGHT`] / [`GLASS_FRAME_ALPHA_DARK`] apply.
@@ -487,6 +489,16 @@ impl Theme {
             sidebar_selected: self.hover,
             ..self
         }
+    }
+
+    /// Text colour for a label drawn on the accent fill (primary buttons).
+    pub fn on_accent(&self) -> Rgba {
+        readable_on(self.accent)
+    }
+
+    /// Text colour for a label drawn on the danger fill.
+    pub fn on_danger(&self) -> Rgba {
+        readable_on(self.danger)
     }
 
     /// The base light palette, used by "System" on a light desktop and "Light".
@@ -566,6 +578,26 @@ impl Theme {
     }
 }
 
+/// White text on `fill`, unless that reads below 3:1 (pale palette accents such
+/// as Catppuccin Mocha's), then near-black. The default blue keeps white.
+pub fn readable_on(fill: Rgba) -> Rgba {
+    let luminance = |c: Rgba| {
+        let lin = |v: f32| {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    };
+    if 1.05 / (luminance(fill) + 0.05) >= 3.0 {
+        rgb(0xffffff)
+    } else {
+        rgb(0x11111b)
+    }
+}
+
 fn tint(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
 }
@@ -577,6 +609,39 @@ mod tests {
     fn hex(color: Rgba) -> u32 {
         let channel = |c: f32| (c * 255.0).round() as u32;
         (channel(color.r) << 16) | (channel(color.g) << 8) | channel(color.b)
+    }
+
+    #[test]
+    fn labels_on_accent_stay_readable_in_every_palette() {
+        let contrast = |a: Rgba, b: Rgba| {
+            let l = |c: Rgba| {
+                let lin = |v: f32| {
+                    if v <= 0.03928 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+            };
+            let (hi, lo) = (l(a).max(l(b)), l(a).min(l(b)));
+            (hi + 0.05) / (lo + 0.05)
+        };
+        // The default blue keeps its white label.
+        assert_eq!(hex(Theme::light().on_accent()), 0xffffff);
+        for option in THEMES.iter() {
+            let theme = Theme::for_name(option.id, WindowAppearance::Dark);
+            assert!(
+                contrast(theme.on_accent(), theme.accent) >= 3.0,
+                "{} on_accent",
+                option.id
+            );
+            assert!(
+                contrast(theme.on_danger(), theme.danger) >= 3.0,
+                "{} on_danger",
+                option.id
+            );
+        }
     }
 
     #[test]

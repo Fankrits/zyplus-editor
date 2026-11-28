@@ -3203,7 +3203,7 @@ impl Zyplus {
                         primary_button(
                             theme,
                             "welcome-create",
-                            icon_label("folder-add", 18.0, rgb(0xffffff), "Create folder"),
+                            icon_label("folder-add", 18.0, theme.on_accent(), "Create folder"),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.create_default_folder(cx))),
                     )
@@ -3337,13 +3337,13 @@ impl Zyplus {
                     .justify_center()
                     .rounded_full()
                     .bg(theme.accent)
-                    .text_color(rgb(0xffffff))
+                    .text_color(theme.on_accent())
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .hover(move |style| style.opacity(0.9))
                     .on_click(cx.listener(|this, _, window, cx| this.new_file(window, cx)))
-                    .child(icon_label("file-add", 16.0, rgb(0xffffff), "New File")),
+                    .child(icon_label("file-add", 16.0, theme.on_accent(), "New File")),
             )
             .child(
                 div()
@@ -3383,7 +3383,7 @@ impl Zyplus {
                     primary_button(
                         theme,
                         "sidebar-open-folder",
-                        icon_label("folder-open", 18.0, rgb(0xffffff), "Open Folder"),
+                        icon_label("folder-open", 18.0, theme.on_accent(), "Open Folder"),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx, false))),
                 )
@@ -5888,7 +5888,7 @@ fn primary_button(theme: &Theme, id: &'static str, label: impl IntoElement) -> S
         .rounded_full()
         .cursor_pointer()
         .bg(theme.accent)
-        .text_color(rgb(0xffffff))
+        .text_color(theme.on_accent())
         .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
         .hover(move |style| style.opacity(0.9))
@@ -5925,7 +5925,7 @@ fn danger_button(theme: &Theme, id: &'static str, label: impl IntoElement) -> St
         .rounded_full()
         .cursor_pointer()
         .bg(theme.danger)
-        .text_color(rgb(0xffffff))
+        .text_color(theme.on_danger())
         .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
         .hover(move |style| style.opacity(0.9))
