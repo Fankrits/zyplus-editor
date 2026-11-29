@@ -57,6 +57,8 @@ mod test_script;
 mod text_stats;
 mod theme;
 mod tree;
+mod tree_dnd;
+mod tree_select;
 mod updater;
 mod view_kind;
 mod window_chrome;
@@ -70,8 +72,9 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     actions, div, px, rgb, size, AnimationExt, AnyElement, App, Application, Bounds, ClipboardItem,
-    Context, Div, Entity, FocusHandle, Focusable, FontWeight, MouseButton, PathPromptOptions, Rgba,
-    ScrollHandle, SharedString, Stateful, Window, WindowControlArea, WindowOptions,
+    Context, Div, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    MouseButton, PathPromptOptions, Rgba, ScrollHandle, SharedString, Stateful, Window,
+    WindowControlArea, WindowOptions,
 };
 
 use csv_view::CsvView;
@@ -112,8 +115,17 @@ actions!(
         TreeDown,
         TreeLeft,
         TreeRight,
-        TreeActivate,
         TreeRename,
+        TreeDelete,
+        TreeSelectUp,
+        TreeSelectDown,
+        TreeSelectFocused,
+        TreeSelectAll,
+        TreeToggle,
+        TreeFirst,
+        TreeLast,
+        TreePageUp,
+        TreePageDown,
         GoToTab1,
         GoToTab2,
         GoToTab3,
@@ -480,6 +492,20 @@ struct DragPath {
     label: String,
 }
 
+/// The drop the pointer is over: the folder the rows would move into and how to draw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DropTarget {
+    parent: String,
+    cursor: tree_dnd::Cursor,
+}
+
+/// Sidebar row geometry, shared by layout, scrolling and drag hit-testing.
+const TREE_ROW_H: f32 = 25.0;
+const TREE_INSET: f32 = 4.0;
+const TREE_INDENT: f32 = 14.0;
+/// Left of level-0 row content inside the tree area (padding + row padding).
+const TREE_CONTENT_LEFT: f32 = 12.0;
+
 /// What follows the pointer while a tab or row is dragged.
 struct DragGhost {
     label: SharedString,
@@ -549,10 +575,14 @@ struct Zyplus {
     menu: Option<MenuState>,
     modal: Option<Modal>,
     dialog_error: Option<SharedString>,
-    /// The rows selected in the sidebar, for Delete and drag affordances.
-    selected: Vec<String>,
-    /// The row a range selection extends from.
-    selection_anchor: Option<String>,
+    /// Sidebar selection, keyboard cursor and range anchor (react-arborist's model).
+    sel: tree_select::TreeSelection,
+    /// Where the rows being dragged would land, while a drag is over the tree.
+    drop_target: Option<DropTarget>,
+    /// The rows of the drag in progress, dimmed in the tree.
+    drag_ids: BTreeSet<String>,
+    /// Characters typed in the tree to jump to a row by name, and when the last one came.
+    type_ahead: (String, Instant),
     /// Which row was clicked and when, to tell a double-click from two clicks.
     last_row_click: Option<(String, Instant)>,
     /// First run before a notes folder has been chosen or skipped.
@@ -902,8 +932,10 @@ impl Zyplus {
             menu: None,
             modal: None,
             dialog_error: None,
-            selected: Vec::new(),
-            selection_anchor: None,
+            sel: tree_select::TreeSelection::default(),
+            drop_target: None,
+            drag_ids: BTreeSet::new(),
+            type_ahead: (String::new(), Instant::now()),
             last_row_click: None,
             welcome: false,
             disabled_extensions: BTreeSet::new(),
@@ -1462,12 +1494,7 @@ impl Zyplus {
         if let Some(active) = self.active.clone() {
             self.active = Some(remapped_path(&active, old, new));
         }
-        for selected in &mut self.selected {
-            *selected = remapped_path(selected, old, new);
-        }
-        if let Some(anchor) = self.selection_anchor.clone() {
-            self.selection_anchor = Some(remapped_path(&anchor, old, new));
-        }
+        self.sel.remap(|id| remapped_path(id, old, new));
         if let Some((clicked, at)) = self.last_row_click.clone() {
             self.last_row_click = Some((remapped_path(&clicked, old, new), at));
         }
@@ -1512,39 +1539,25 @@ impl Zyplus {
         cx.notify();
     }
 
-    /// Applies a click on a sidebar row: plain replaces the selection, the
-    /// command/alt key toggles one row, shift extends from the last anchor.
-    fn select_row(&mut self, id: &str, modifiers: &gpui::Modifiers, cx: &mut Context<Self>) {
-        if modifiers.shift {
-            let rows: Vec<String> = tree::visible_rows(&self.tree, &self.open_folders)
-                .into_iter()
-                .map(|row| row.id)
-                .collect();
-            let anchor = self
-                .selection_anchor
-                .clone()
-                .unwrap_or_else(|| id.to_string());
-            let from = rows.iter().position(|row| row == &anchor);
-            let to = rows.iter().position(|row| row == id);
-            match (from, to) {
-                (Some(from), Some(to)) => {
-                    let (start, end) = if from <= to { (from, to) } else { (to, from) };
-                    self.selected = rows[start..=end].to_vec();
-                }
-                _ => self.selected = vec![id.to_string()],
-            }
-        } else if modifiers.secondary() || modifiers.alt {
-            if let Some(index) = self.selected.iter().position(|path| path == id) {
-                self.selected.remove(index);
+    /// Applies a click on a sidebar row like react-arborist: Command/Ctrl toggles the
+    /// row, Shift extends from the anchor, a plain click selects only this row.
+    /// Returns true for a plain click, which also activates the row.
+    fn click_row(&mut self, id: &str, modifiers: &gpui::Modifiers) -> bool {
+        if modifiers.secondary() {
+            if self.sel.contains(id) {
+                self.sel.deselect(id);
             } else {
-                self.selected.push(id.to_string());
-                self.selection_anchor = Some(id.to_string());
+                self.sel.select_multi(id);
             }
+            false
+        } else if modifiers.shift {
+            let ids = self.tree_row_ids();
+            self.sel.select_contiguous(&ids, id);
+            false
         } else {
-            self.selected = vec![id.to_string()];
-            self.selection_anchor = Some(id.to_string());
+            self.sel.select(id);
+            true
         }
-        cx.notify();
     }
 
     /// Drops a dragged tab in front of `target`, or at the end for `None`.
@@ -1584,20 +1597,46 @@ impl Zyplus {
         double
     }
 
-    // ---- sidebar keyboard -----------------------------------------------
+    // ---- sidebar keyboard (the react-arborist key map) ---------------------
+    //
+    // Arrows move only the cursor; Space / Cmd-Down select and open it; Shift-arrows
+    // extend the selection; Enter or F2 renames; Backspace deletes; `a` / `A` create
+    // a file / folder; `*` opens the siblings; typing a name jumps to it.
 
-    /// The visible row the sidebar cursor is on (the selection's anchor).
-    fn tree_cursor_row(&self) -> Option<tree::Row> {
-        let id = self.selection_anchor.as_ref()?;
+    fn tree_rows(&self) -> Vec<tree::Row> {
         tree::visible_rows(&self.tree, &self.open_folders)
-            .into_iter()
-            .find(|row| &row.id == id)
     }
 
-    /// Arrow keys in the tree: move the cursor and selection, or open and
-    /// close folders (see `nav::tree_move`).
-    fn tree_nav(&mut self, key: nav::TreeKey, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = tree::visible_rows(&self.tree, &self.open_folders);
+    fn tree_row_ids(&self) -> Vec<String> {
+        self.tree_rows().into_iter().map(|row| row.id).collect()
+    }
+
+    /// The visible row the keyboard cursor is on.
+    fn tree_cursor_row(&self) -> Option<tree::Row> {
+        let id = self.sel.focus()?;
+        self.tree_rows().into_iter().find(|row| row.id == id)
+    }
+
+    /// Moves the keyboard cursor to the row at `index` and scrolls it into view.
+    fn tree_focus_index(&mut self, rows: &[tree::Row], index: usize, window: &mut Window) {
+        if let Some(row) = rows.get(index) {
+            self.sel.set_focus(&row.id);
+            self.scroll_tree_to(index);
+        }
+        self.refocus_editor = false;
+        window.focus(&self.tree_focus);
+    }
+
+    /// Arrow keys: move the cursor, or open and close folders (see `nav::tree_move`).
+    /// With `extend` (Shift), Up and Down also grow the selection.
+    fn tree_nav(
+        &mut self,
+        key: nav::TreeKey,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.tree_rows();
         let shapes: Vec<nav::RowShape> = rows
             .iter()
             .map(|row| nav::RowShape {
@@ -1607,44 +1646,53 @@ impl Zyplus {
             })
             .collect();
         let current = self
-            .selection_anchor
-            .as_ref()
-            .and_then(|id| rows.iter().position(|row| &row.id == id));
+            .sel
+            .focus()
+            .and_then(|id| rows.iter().position(|row| row.id == id));
         match nav::tree_move(&shapes, current, key) {
             nav::TreeMove::Nothing => {}
             nav::TreeMove::Select(index) => {
-                let id = rows[index].id.clone();
-                self.selected = vec![id.clone()];
-                self.selection_anchor = Some(id);
-                self.scroll_tree_to(index);
+                let vertical = matches!(key, nav::TreeKey::Up | nav::TreeKey::Down);
+                if let (true, true, Some(from)) = (extend, vertical, current) {
+                    let target = rows[index].id.clone();
+                    if self.sel.contains(&rows[from].id) {
+                        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+                        self.sel.select_contiguous(&ids, &target);
+                    } else {
+                        self.sel.select_multi(&target);
+                    }
+                    self.scroll_tree_to(index);
+                    self.refocus_editor = false;
+                    window.focus(&self.tree_focus);
+                } else {
+                    self.tree_focus_index(&rows, index, window);
+                }
             }
             nav::TreeMove::Expand(index) | nav::TreeMove::Collapse(index) => {
                 let id = rows[index].id.clone();
                 self.toggle_folder(&id, cx);
+                self.refocus_editor = false;
+                window.focus(&self.tree_focus);
             }
         }
-        self.refocus_editor = false;
-        window.focus(&self.tree_focus);
         cx.notify();
     }
 
     /// Keeps the sidebar row at `index` on screen, scrolling only when it is
-    /// out of view. Rows are 25px with a 4px top inset (see `render_sidebar`).
+    /// out of view.
     fn scroll_tree_to(&self, index: usize) {
-        const ROW_H: f32 = 25.0;
-        const INSET: f32 = 4.0;
         let viewport = f32::from(self.tree_scroll.bounds().size.height);
         if viewport <= 0.0 {
             return;
         }
         let offset = self.tree_scroll.offset();
         let shown = -f32::from(offset.y);
-        let top = INSET + index as f32 * ROW_H;
-        let bottom = top + ROW_H;
+        let top = TREE_INSET + index as f32 * TREE_ROW_H;
+        let bottom = top + TREE_ROW_H;
         let target = if top < shown {
-            Some(top - INSET)
+            Some(top - TREE_INSET)
         } else if bottom > shown + viewport {
-            Some(bottom + INSET - viewport)
+            Some(bottom + TREE_INSET - viewport)
         } else {
             None
         };
@@ -1654,22 +1702,53 @@ impl Zyplus {
         }
     }
 
-    /// Enter on the cursor row. A folder opens or closes. A file opens in a
-    /// tab only when the tree opens that file type (`handleActivate` in `FileTree.tsx`).
-    fn tree_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The first and last row index at least partly in view.
+    fn tree_visible_range(&self, len: usize) -> (usize, usize) {
+        let viewport = f32::from(self.tree_scroll.bounds().size.height);
+        let shown = -f32::from(self.tree_scroll.offset().y);
+        let first = (((shown - TREE_INSET) / TREE_ROW_H).floor().max(0.0) as usize)
+            .min(len.saturating_sub(1));
+        let last = (((shown + viewport - TREE_INSET) / TREE_ROW_H)
+            .floor()
+            .max(0.0) as usize)
+            .min(len.saturating_sub(1));
+        (first, last)
+    }
+
+    /// Space: a file is selected and opened, a folder opens or closes.
+    fn tree_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.tree_cursor_row() else {
             return;
         };
         if row.is_folder {
             self.toggle_folder(&row.id, cx);
-            return;
+        } else {
+            self.sel.select(&row.id);
+            self.tree_activate_file(&row, window, cx);
         }
+        cx.notify();
+    }
+
+    /// Cmd/Ctrl-Down: select the cursor row and open it (a folder is only selected).
+    fn tree_select_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.tree_cursor_row() else {
+            return;
+        };
+        self.sel.select(&row.id);
+        if !row.is_folder {
+            self.tree_activate_file(&row, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens a file in a tab when the tree opens that file type.
+    fn tree_activate_file(&mut self, row: &tree::Row, window: &mut Window, cx: &mut Context<Self>) {
         if nav::tree_opens(&row.name, |id| self.extension_enabled(id)) {
             self.open_document(&row.id, Some(window), cx);
         }
     }
 
-    /// F2 on the cursor row. Project roots cannot be renamed, as in `FileTree.tsx`.
+    /// Enter / F2 on the cursor row. Project roots cannot be renamed.
     fn tree_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.tree_cursor_row() else {
             return;
@@ -1680,34 +1759,295 @@ impl Zyplus {
         self.open_rename(&row.id, row.is_folder, Some(window), cx);
     }
 
+    /// Backspace / Delete: the whole selection when several rows are selected,
+    /// otherwise the row under the cursor.
+    fn tree_delete(&mut self, cx: &mut Context<Self>) {
+        if self.sel.len() > 1 {
+            self.delete_selected(cx);
+        } else if let Some(focus) = self.sel.focus().map(str::to_string) {
+            self.delete_paths(vec![focus], cx);
+        } else {
+            self.delete_selected(cx);
+        }
+    }
+
+    /// The folder `a` / `A` create in: the cursor row when it is an open folder,
+    /// otherwise its parent; the first project when there is no cursor.
+    fn tree_insert_dir(&self) -> Option<String> {
+        match self.tree_cursor_row() {
+            Some(row) if row.is_folder && row.is_open => Some(row.id),
+            Some(row) => Some(paths::dirname_of(&row.id)),
+            None => self.roots.first().cloned(),
+        }
+    }
+
+    /// `*`: open every sibling folder of the cursor row, or close them all when
+    /// the cursor row is open.
+    fn tree_open_siblings(&mut self, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        let Some(index) = self
+            .sel
+            .focus()
+            .and_then(|id| rows.iter().position(|row| row.id == id))
+        else {
+            return;
+        };
+        let depth = rows[index].depth;
+        let opening = !rows[index].is_open;
+        let mut start = index;
+        while start > 0 && rows[start - 1].depth >= depth {
+            start -= 1;
+        }
+        let mut end = index;
+        while end + 1 < rows.len() && rows[end + 1].depth >= depth {
+            end += 1;
+        }
+        let siblings: Vec<String> = rows[start..=end]
+            .iter()
+            .filter(|row| row.depth == depth && row.is_folder && row.is_open != opening)
+            .map(|row| row.id.clone())
+            .collect();
+        for id in siblings {
+            self.toggle_folder(&id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Printable keys in the tree: `a` / `A` create, `*` opens siblings, and
+    /// anything else jumps to the first row whose name starts with what was
+    /// just typed (the buffer resets after 600 ms).
+    fn tree_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+            return;
+        }
+        let Some(typed) = keystroke.key_char.as_deref() else {
+            return;
+        };
+        let mut chars = typed.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return;
+        };
+        if ch.is_control() || ch == ' ' {
+            return;
+        }
+        match ch {
+            'a' | 'A' => {
+                let dir = self.tree_insert_dir().unwrap_or_default();
+                let action = if ch == 'a' {
+                    MenuAction::NewFile(dir)
+                } else {
+                    MenuAction::NewFolder(dir)
+                };
+                self.run_menu(action, window, cx);
+            }
+            '*' => self.tree_open_siblings(cx),
+            _ => {
+                let now = Instant::now();
+                if now.duration_since(self.type_ahead.1) > Duration::from_millis(600) {
+                    self.type_ahead.0.clear();
+                }
+                self.type_ahead.0.extend(ch.to_lowercase());
+                self.type_ahead.1 = now;
+                let rows = self.tree_rows();
+                let term = self.type_ahead.0.clone();
+                if let Some(index) = rows
+                    .iter()
+                    .position(|row| row.name.to_lowercase().starts_with(&term))
+                {
+                    self.tree_focus_index(&rows, index, window);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     fn tree_up(&mut self, _: &TreeUp, window: &mut Window, cx: &mut Context<Self>) {
-        self.tree_nav(nav::TreeKey::Up, window, cx);
+        self.tree_nav(nav::TreeKey::Up, false, window, cx);
     }
 
     fn tree_down(&mut self, _: &TreeDown, window: &mut Window, cx: &mut Context<Self>) {
-        self.tree_nav(nav::TreeKey::Down, window, cx);
+        self.tree_nav(nav::TreeKey::Down, false, window, cx);
     }
 
     fn tree_left(&mut self, _: &TreeLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.tree_nav(nav::TreeKey::Left, window, cx);
+        self.tree_nav(nav::TreeKey::Left, false, window, cx);
     }
 
     fn tree_right(&mut self, _: &TreeRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.tree_nav(nav::TreeKey::Right, window, cx);
+        self.tree_nav(nav::TreeKey::Right, false, window, cx);
     }
 
-    fn tree_activate_action(
+    fn tree_select_up(&mut self, _: &TreeSelectUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_nav(nav::TreeKey::Up, true, window, cx);
+    }
+
+    fn tree_select_down(
         &mut self,
-        _: &TreeActivate,
+        _: &TreeSelectDown,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tree_activate(window, cx);
+        self.tree_nav(nav::TreeKey::Down, true, window, cx);
+    }
+
+    fn tree_select_focused_action(
+        &mut self,
+        _: &TreeSelectFocused,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_select_focused(window, cx);
+    }
+
+    fn tree_select_all(&mut self, _: &TreeSelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.tree_row_ids();
+        self.sel.select_all(&ids);
+        if let Some(last) = ids.len().checked_sub(1) {
+            self.scroll_tree_to(last);
+        }
         cx.notify();
+    }
+
+    fn tree_toggle_action(&mut self, _: &TreeToggle, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_toggle(window, cx);
+    }
+
+    fn tree_first(&mut self, _: &TreeFirst, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        self.tree_focus_index(&rows, 0, window);
+        cx.notify();
+    }
+
+    fn tree_last(&mut self, _: &TreeLast, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        if let Some(last) = rows.len().checked_sub(1) {
+            self.tree_focus_index(&rows, last, window);
+        }
+        cx.notify();
+    }
+
+    fn tree_page(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let (start, stop) = self.tree_visible_range(rows.len());
+        let current = self
+            .sel
+            .focus()
+            .and_then(|id| rows.iter().position(|row| row.id == id))
+            .unwrap_or(0);
+        let target = nav::page_target(current, start, stop, rows.len(), up);
+        self.tree_focus_index(&rows, target, window);
+        cx.notify();
+    }
+
+    fn tree_page_up(&mut self, _: &TreePageUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_page(true, window, cx);
+    }
+
+    fn tree_page_down(&mut self, _: &TreePageDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_page(false, window, cx);
     }
 
     fn tree_rename_action(&mut self, _: &TreeRename, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_rename(window, cx);
+    }
+
+    fn tree_delete_action(&mut self, _: &TreeDelete, _: &mut Window, cx: &mut Context<Self>) {
+        self.tree_delete(cx);
+    }
+
+    // ---- sidebar drag and drop ---------------------------------------------
+
+    /// Opens a folder in the tree (loading its children first) if it is closed.
+    fn open_folder(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.open_folders.contains(id) {
+            self.toggle_folder(id, cx);
+        }
+    }
+
+    /// The pointer moved with rows in hand: work out where they would land
+    /// (`tree_dnd::compute_drop`) and keep the highlight or line in step.
+    fn on_tree_drag_move(&mut self, event: &DragMoveEvent<DragPath>, cx: &mut Context<Self>) {
+        let position = event.event.position;
+        let bounds = event.bounds;
+        let before = self.drop_target.clone();
+        if !bounds.contains(&position) {
+            self.drop_target = None;
+            if before.is_some() {
+                cx.notify();
+            }
+            return;
+        }
+
+        // Near the top or bottom edge the list scrolls under the drag.
+        const EDGE: f32 = 28.0;
+        let from_top = f32::from(position.y - bounds.origin.y);
+        let from_bottom = f32::from(bounds.bottom() - position.y);
+        let step = if from_top < EDGE {
+            (EDGE - from_top) / EDGE * 10.0
+        } else if from_bottom < EDGE {
+            -(EDGE - from_bottom) / EDGE * 10.0
+        } else {
+            0.0
+        };
+        if step != 0.0 {
+            let offset = self.tree_scroll.offset();
+            let max = f32::from(self.tree_scroll.max_offset().height);
+            let y = (f32::from(offset.y) + step).clamp(-max, 0.0);
+            self.tree_scroll.set_offset(gpui::point(offset.x, px(y)));
+        }
+
+        let rows = self.tree_rows();
+        let shapes: Vec<tree_dnd::RowShape> = rows
+            .iter()
+            .map(|row| tree_dnd::RowShape {
+                depth: row.depth,
+                is_folder: row.is_folder,
+                is_open: row.is_open,
+            })
+            .collect();
+        let content_y = from_top - f32::from(self.tree_scroll.offset().y) - TREE_INSET;
+        let (hovered, y) = if shapes.is_empty() || content_y < 0.0 {
+            (Some(0), 0.0)
+        } else {
+            let index = (content_y / TREE_ROW_H) as usize;
+            if index >= shapes.len() {
+                (None, 0.0)
+            } else {
+                (Some(index), content_y - index as f32 * TREE_ROW_H)
+            }
+        };
+        let x = f32::from(position.x - bounds.origin.x) - TREE_CONTENT_LEFT;
+        let computed = tree_dnd::compute_drop(&shapes, hovered, y, TREE_ROW_H, x, TREE_INDENT);
+
+        let dragged = &event.drag(cx).paths;
+        self.drop_target = computed
+            .parent
+            .map(|row| rows[row].id.clone())
+            .filter(|parent| dragged.iter().any(|src| paths::can_move_into(src, parent)))
+            .map(|parent| DropTarget {
+                parent,
+                cursor: computed.cursor,
+            });
+        if self.drop_target != before {
+            cx.notify();
+        }
+    }
+
+    /// The rows were released over the tree: move them into the folder the
+    /// pointer last pointed at, and open that folder.
+    fn drop_on_tree(&mut self, dragged: &DragPath, cx: &mut Context<Self>) {
+        self.drag_ids.clear();
+        let Some(target) = self.drop_target.take() else {
+            cx.notify();
+            return;
+        };
+        self.move_into(&dragged.paths, &target.parent, cx);
+        self.open_folder(&target.parent, cx);
     }
 
     /// Cmd-G / Cmd-Shift-G and Shift-Enter in the query: step the open find
@@ -1735,10 +2075,15 @@ impl Zyplus {
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        // Project roots are closed, never deleted from disk.
+        let selected: Vec<String> = self.sel.ids().iter().cloned().collect();
+        self.delete_paths(selected, cx);
+    }
+
+    /// Asks before deleting `candidates` (files and folders, nested ones folded into
+    /// their folder). Project roots are closed, never deleted from disk.
+    fn delete_paths(&mut self, candidates: Vec<String>, cx: &mut Context<Self>) {
         let paths: Vec<String> = paths::top_level(
-            &self
-                .selected
+            &candidates
                 .iter()
                 .filter(|path| !self.roots.iter().any(|root| root == *path))
                 .filter(|path| tree::find_tree_node(&self.tree, path).is_some())
@@ -2805,6 +3150,10 @@ impl Zyplus {
                 return;
             }
         }
+        let first_gone = self
+            .tree_rows()
+            .iter()
+            .position(|row| doomed.iter().any(|path| paths::is_under(&row.id, path)));
         let remove: Vec<String> = self
             .tabs
             .iter()
@@ -2817,11 +3166,16 @@ impl Zyplus {
         }
         self.open_folders
             .retain(|id| !doomed.iter().any(|path| paths::is_under(id, path)));
-        self.selected
-            .retain(|id| !doomed.iter().any(|path| paths::is_under(id, path)));
-        self.selection_anchor = None;
+        self.sel.forget_under(&doomed);
         self.error = None;
         self.refresh_tree(cx);
+        // The cursor lands on the row that took the deleted one's place.
+        let rows = self.tree_rows();
+        if let Some(index) = first_gone {
+            if let Some(row) = rows.get(index.min(rows.len().saturating_sub(1))) {
+                self.sel.set_focus(&row.id);
+            }
+        }
         self.persist();
     }
 
@@ -2873,8 +3227,8 @@ impl Zyplus {
                 self.dialog_error = None;
                 self.focus_modal = true;
                 // Delete acts on the whole selection when the row is part of it.
-                let paths = if self.selected.iter().any(|selected| selected == &path) {
-                    self.selected.clone()
+                let paths = if self.sel.contains(&path) {
+                    paths::top_level(&self.sel.ids().iter().cloned().collect::<Vec<_>>())
                 } else {
                     vec![path]
                 };
@@ -3293,12 +3647,37 @@ impl Zyplus {
         &mut self,
         theme: &Theme,
         chrome: &window_chrome::Chrome,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        // A drag that ended without a drop (released elsewhere, Escape) leaves
+        // nothing behind.
+        if !cx.has_active_drag() && (!self.drag_ids.is_empty() || self.drop_target.is_some()) {
+            self.drag_ids.clear();
+            self.drop_target = None;
+        }
         let rows = tree::visible_rows(&self.tree, &self.open_folders);
         let active = self.active.clone();
-        let selected_rows: BTreeSet<String> = self.selected.iter().cloned().collect();
+        let selected_rows: BTreeSet<String> = self.sel.ids().clone();
         let root_ids: BTreeSet<String> = self.roots.iter().cloned().collect();
+        let focus_id = self.sel.focus().map(str::to_string);
+        let tree_focused = self.tree_focus.is_focused(window);
+        let dragging = self.drag_ids.clone();
+        let highlight_row = match self.drop_target {
+            Some(DropTarget {
+                cursor: tree_dnd::Cursor::Highlight(row),
+                ..
+            }) => Some(row),
+            _ => None,
+        };
+        let drop_line = match self.drop_target {
+            Some(DropTarget {
+                cursor: tree_dnd::Cursor::Line { row, level },
+                ..
+            }) => Some((row, level)),
+            _ => None,
+        };
+        let weak = cx.entity().downgrade();
 
         let update_pill = self.update_status.pill_label().map(|label| {
             div()
@@ -3461,7 +3840,7 @@ impl Zyplus {
                 )
                 .into_any_element()
         } else {
-            div()
+            let scroll = div()
                 .id("tree-scroll")
                 .key_context("ZyplusTree")
                 .track_focus(&self.tree_focus)
@@ -3470,8 +3849,29 @@ impl Zyplus {
                 .on_action(cx.listener(Self::tree_down))
                 .on_action(cx.listener(Self::tree_left))
                 .on_action(cx.listener(Self::tree_right))
-                .on_action(cx.listener(Self::tree_activate_action))
+                .on_action(cx.listener(Self::tree_select_up))
+                .on_action(cx.listener(Self::tree_select_down))
+                .on_action(cx.listener(Self::tree_select_focused_action))
+                .on_action(cx.listener(Self::tree_select_all))
+                .on_action(cx.listener(Self::tree_toggle_action))
+                .on_action(cx.listener(Self::tree_first))
+                .on_action(cx.listener(Self::tree_last))
+                .on_action(cx.listener(Self::tree_page_up))
+                .on_action(cx.listener(Self::tree_page_down))
                 .on_action(cx.listener(Self::tree_rename_action))
+                .on_action(cx.listener(Self::tree_delete_action))
+                .on_key_down(cx.listener(Self::tree_key_down))
+                // A click on empty space clears the selection (rows stop theirs).
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sel.deselect_all();
+                    cx.notify();
+                }))
+                .on_drag_move(cx.listener(|this, event: &DragMoveEvent<DragPath>, _, cx| {
+                    this.on_tree_drag_move(event, cx);
+                }))
+                .on_drop(cx.listener(|this, dragged: &DragPath, _, cx| {
+                    this.drop_on_tree(dragged, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -3494,13 +3894,15 @@ impl Zyplus {
                 .px_1()
                 .py_1()
                 .overflow_y_scroll()
-                .children(rows.into_iter().map(|row| {
+                .children(rows.into_iter().enumerate().map(|(index, row)| {
                     let is_active = active.as_deref() == Some(row.id.as_str());
                     let is_selected = selected_rows.contains(&row.id);
                     let is_folder = row.is_folder;
                     let is_root = row.is_root;
                     let row_id = row.id.clone();
-                    let drop_dir = row.id.clone();
+                    let is_focused = tree_focused && focus_id.as_deref() == Some(row.id.as_str());
+                    let is_drop_target = highlight_row == Some(index);
+                    let is_dragging = dragging.contains(&row.id);
                     let name = if row.is_root {
                         row.name.to_uppercase()
                     } else {
@@ -3538,9 +3940,12 @@ impl Zyplus {
                     let new_file_dir = row.id.clone();
                     let new_folder_dir = row.id.clone();
                     let hover_group = group.clone();
-                    let over_dir = row.id.clone();
                     let drop_bg = Rgba {
                         a: 0.30,
+                        ..theme.accent
+                    };
+                    let focus_ring = Rgba {
+                        a: if is_focused { 0.6 } else { 0.0 },
                         ..theme.accent
                     };
                     let enter_id = SharedString::from(format!("row-in-{}", row.id));
@@ -3551,9 +3956,11 @@ impl Zyplus {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .h(px(25.0))
-                        .pl(px(8.0 + row.depth as f32 * 14.0))
+                        .h(px(TREE_ROW_H))
+                        .pl(px(7.0 + row.depth as f32 * TREE_INDENT))
                         .pr_1()
+                        .border_1()
+                        .border_color(focus_ring)
                         .rounded_full()
                         .cursor_pointer()
                         .text_size(px(12.0))
@@ -3562,6 +3969,8 @@ impl Zyplus {
                         .when(is_active, |el| el.bg(accent_soft))
                         .when(is_selected && !is_active, |el| el.bg(selected_bg))
                         .when(!is_active, |el| el.hover(move |style| style.bg(hover_bg)))
+                        .when(is_drop_target, |el| el.bg(drop_bg))
+                        .when(is_dragging, |el| el.opacity(0.45))
                         .when(!is_root, |el| {
                             // Dragging a selected row drags the whole selection (without
                             // project roots, and without items already inside a dragged folder).
@@ -3583,6 +3992,7 @@ impl Zyplus {
                                 name.clone()
                             };
                             let ghost_theme = *theme;
+                            let weak = weak.clone();
                             el.on_drag(
                                 DragPath {
                                     paths: drag_paths,
@@ -3591,64 +4001,36 @@ impl Zyplus {
                                 move |drag: &DragPath, _offset, _window, cx| {
                                     let label = SharedString::from(drag.label.clone());
                                     let theme = ghost_theme;
+                                    let ids: BTreeSet<String> =
+                                        drag.paths.iter().cloned().collect();
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.drag_ids = ids;
+                                        cx.notify();
+                                    });
                                     cx.new(|_| DragGhost { label, theme })
                                 },
                             )
                         })
-                        .when(is_folder, |el| {
-                            // Lights up only when the drop would actually move something.
-                            el.drag_over::<DragPath>(move |style, drag, _, _| {
-                                if drag
-                                    .paths
-                                    .iter()
-                                    .any(|src| paths::can_move_into(src, &over_dir))
-                                {
-                                    style.bg(drop_bg)
-                                } else {
-                                    style
-                                }
-                            })
-                            .on_drop(cx.listener(
-                                move |this, dragged: &DragPath, _, cx| {
-                                    this.move_into(&dragged.paths, &drop_dir, cx);
-                                },
-                            ))
-                        })
                         .on_mouse_down(MouseButton::Left, {
-                            let select_id = row_id.clone();
-                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.listener(move |this, _: &gpui::MouseDownEvent, window, _| {
+                                // Selecting happens on click, so pressing a selected row
+                                // to drag keeps the whole selection.
                                 this.refocus_editor = false;
                                 window.focus(&this.tree_focus);
-                                // Pressing a row that is already part of a multi-selection
-                                // keeps the selection, so the drag that may follow carries all
-                                // of it. A plain click (no drag) collapses it in `on_click`.
-                                let plain = !event.modifiers.shift
-                                    && !event.modifiers.secondary()
-                                    && !event.modifiers.alt;
-                                if plain
-                                    && this.selected.len() > 1
-                                    && this.selected.contains(&select_id)
-                                {
-                                    this.selection_anchor = Some(select_id.clone());
-                                    cx.notify();
-                                    return;
-                                }
-                                this.select_row(&select_id, &event.modifiers, cx);
                             })
                         })
                         .on_click(
                             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                // The tree's own click (clear selection) is for empty space.
+                                cx.stop_propagation();
                                 let modifiers = match event {
                                     gpui::ClickEvent::Mouse(mouse) => mouse.down.modifiers,
                                     gpui::ClickEvent::Keyboard(_) => gpui::Modifiers::default(),
                                 };
-                                if modifiers.shift || modifiers.secondary() || modifiers.alt {
+                                this.refocus_editor = false;
+                                if !this.click_row(&row_id, &modifiers) {
+                                    cx.notify();
                                     return;
-                                }
-                                // The click ended without a drag: now a multi-selection
-                                // narrows to the clicked row.
-                                if this.selected.len() > 1 {
-                                    this.select_row(&row_id, &gpui::Modifiers::default(), cx);
                                 }
                                 let double = this.register_row_click(&row_id);
                                 if is_folder {
@@ -3674,9 +4056,10 @@ impl Zyplus {
                                 cx.stop_propagation();
                                 this.refocus_editor = false;
                                 window.focus(&this.tree_focus);
-                                if !this.selected.iter().any(|path| path == &menu_path) {
-                                    this.selected = vec![menu_path.clone()];
-                                    this.selection_anchor = Some(menu_path.clone());
+                                if this.sel.contains(&menu_path) {
+                                    this.sel.set_focus(&menu_path);
+                                } else {
+                                    this.sel.select(&menu_path);
                                 }
                                 let items = this.row_menu(&menu_path, is_folder, is_root);
                                 this.open_menu(
@@ -3745,7 +4128,43 @@ impl Zyplus {
                         })
                         .with_animation(enter_id, anim::enter(180), |el, t| el.opacity(t))
                         .into_any_element()
-                }))
+                }));
+
+            // The line a drop between rows lands on, with the dot react-arborist draws.
+            let line = drop_line.and_then(|(row, level)| {
+                let viewport = f32::from(self.tree_scroll.bounds().size.height);
+                let y =
+                    TREE_INSET + row as f32 * TREE_ROW_H + f32::from(self.tree_scroll.offset().y);
+                (y > -2.0 && y < viewport).then(|| {
+                    div()
+                        .absolute()
+                        .top(px(y - 4.0))
+                        .left(px(TREE_CONTENT_LEFT + level as f32 * TREE_INDENT))
+                        .right(px(8.0))
+                        .h(px(8.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .border_2()
+                                .border_color(theme.accent),
+                        )
+                        .child(div().flex_1().h(px(2.0)).rounded(px(1.0)).bg(theme.accent))
+                })
+            });
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(scroll)
+                .children(line)
                 .into_any_element()
         };
 
@@ -6170,7 +6589,7 @@ impl Zyplus {
             // narrows, so it is revealed (and slides a little) instead of
             // reflowing while it moves.
             let inner = self
-                .render_sidebar(&theme, &chrome, cx)
+                .render_sidebar(&theme, &chrome, window, cx)
                 .ml(px(-(1.0 - sidebar_open) * 40.0))
                 .when(sidebar_open < 1.0, |el| el.opacity(sidebar_open));
             Some(

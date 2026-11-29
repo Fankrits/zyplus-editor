@@ -676,7 +676,7 @@ impl Zyplus {
         };
         self.refocus_editor = false;
         window.focus(&self.tree_focus);
-        self.select_row(path, &gpui::Modifiers::default(), cx);
+        self.sel.select(path);
         if row.is_folder {
             self.toggle_folder(path, cx);
         } else if crate::nav::tree_opens(&row.name, |id| self.extension_enabled(id)) {
@@ -954,9 +954,12 @@ impl Zyplus {
         ));
         out.push_str(&format!(
             "tree_cursor={}\n",
-            self.selection_anchor.clone().unwrap_or_default()
+            self.sel.focus().unwrap_or_default()
         ));
-        out.push_str(&format!("tree_selected={}\n", self.selected.join("|")));
+        out.push_str(&format!(
+            "tree_selected={}\n",
+            self.sel.ids().iter().cloned().collect::<Vec<_>>().join("|")
+        ));
         let menu: Vec<String> = self
             .menu
             .as_ref()

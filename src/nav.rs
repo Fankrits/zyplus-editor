@@ -89,6 +89,24 @@ pub fn tree_move(rows: &[RowShape], current: Option<usize>, key: TreeKey) -> Tre
     }
 }
 
+/// Page Up / Page Down: with the cursor inside the view it jumps to the view's
+/// edge, and from the edge it moves a page further (`pageUp` / `pageDown` in
+/// react-arborist). `start` and `stop` are the first and last rows in view.
+pub fn page_target(current: usize, start: usize, stop: usize, len: usize, up: bool) -> usize {
+    let page = stop.saturating_sub(start);
+    if up {
+        if current > start {
+            start
+        } else {
+            start.saturating_sub(page)
+        }
+    } else if current < stop {
+        stop
+    } else {
+        (current + page).min(len.saturating_sub(1))
+    }
+}
+
 /// Extensions of the Markdown/plain-text files the tree opens (`isMarkdownFile`).
 const MARKDOWN_TREE_EXTENSIONS: [&str; 3] = [".md", ".markdown", ".txt"];
 
@@ -174,6 +192,17 @@ pub fn find_next_index(matches: &[Range<usize>], caret: Range<usize>, delta: isi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_keys_jump_to_the_view_edge_then_a_page_further() {
+        // 40 rows, rows 10..=19 in view (a page of 9).
+        assert_eq!(page_target(14, 10, 19, 40, false), 19);
+        assert_eq!(page_target(19, 10, 19, 40, false), 28);
+        assert_eq!(page_target(36, 30, 39, 40, false), 39);
+        assert_eq!(page_target(14, 10, 19, 40, true), 10);
+        assert_eq!(page_target(10, 10, 19, 40, true), 1);
+        assert_eq!(page_target(3, 0, 9, 40, true), 0);
+    }
 
     fn row(depth: usize, is_folder: bool, is_open: bool) -> RowShape {
         RowShape {

@@ -8,11 +8,12 @@ use gpui::KeyBinding;
 
 use crate::platform::Os;
 use crate::{
-    editor, rich_editor, CloseOverlay, CloseTab, CopyMarkdown, CopyPath, DeleteSelection, ExportMd,
-    ExportPdf, Find, FindNext, FindPrev, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5,
-    GoToTab6, GoToTab7, GoToTab8, GoToTab9, HideApp, HideOthers, Minimize, NewFile, NewFolder,
-    NextTab, OpenFile, OpenFolder, PrevTab, Quit, Replace, Save, Settings, Shortcuts, ToggleMode,
-    ToggleSidebar, TreeActivate, TreeDown, TreeLeft, TreeRename, TreeRight, TreeUp,
+    editor, rich_editor, CloseOverlay, CloseTab, CopyMarkdown, CopyPath, ExportMd, ExportPdf, Find,
+    FindNext, FindPrev, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7,
+    GoToTab8, GoToTab9, HideApp, HideOthers, Minimize, NewFile, NewFolder, NextTab, OpenFile,
+    OpenFolder, PrevTab, Quit, Replace, Save, Settings, Shortcuts, ToggleMode, ToggleSidebar,
+    TreeDelete, TreeDown, TreeFirst, TreeLast, TreeLeft, TreePageDown, TreePageUp, TreeRename,
+    TreeRight, TreeSelectAll, TreeSelectDown, TreeSelectFocused, TreeSelectUp, TreeToggle, TreeUp,
 };
 
 /// Prefixes `rest` with the platform's primary shortcut modifier: `cmd-` on
@@ -94,13 +95,22 @@ pub fn app_bindings(os: Os) -> Vec<KeyBinding> {
 
     let tree = Some("ZyplusTree");
     out.extend([
-        KeyBinding::new("delete", DeleteSelection, tree),
-        KeyBinding::new("backspace", DeleteSelection, tree),
+        KeyBinding::new("delete", TreeDelete, tree),
+        KeyBinding::new("backspace", TreeDelete, tree),
         KeyBinding::new("up", TreeUp, tree),
         KeyBinding::new("down", TreeDown, tree),
         KeyBinding::new("left", TreeLeft, tree),
         KeyBinding::new("right", TreeRight, tree),
-        KeyBinding::new("enter", TreeActivate, tree),
+        KeyBinding::new("shift-up", TreeSelectUp, tree),
+        KeyBinding::new("shift-down", TreeSelectDown, tree),
+        KeyBinding::new(&primary(os, "down"), TreeSelectFocused, tree),
+        KeyBinding::new(&primary(os, "a"), TreeSelectAll, tree),
+        KeyBinding::new("home", TreeFirst, tree),
+        KeyBinding::new("end", TreeLast, tree),
+        KeyBinding::new("pageup", TreePageUp, tree),
+        KeyBinding::new("pagedown", TreePageDown, tree),
+        KeyBinding::new("space", TreeToggle, tree),
+        KeyBinding::new("enter", TreeRename, tree),
         KeyBinding::new("f2", TreeRename, tree),
     ]);
 
@@ -420,13 +430,22 @@ mod tests {
             ("cmd-8", Some("Zyplus"), "zyplus::GoToTab8"),
             ("cmd-9", Some("Zyplus"), "zyplus::GoToTab9"),
             // ZyplusTree
-            ("delete", Some("ZyplusTree"), "zyplus::DeleteSelection"),
-            ("backspace", Some("ZyplusTree"), "zyplus::DeleteSelection"),
+            ("delete", Some("ZyplusTree"), "zyplus::TreeDelete"),
+            ("backspace", Some("ZyplusTree"), "zyplus::TreeDelete"),
             ("up", Some("ZyplusTree"), "zyplus::TreeUp"),
             ("down", Some("ZyplusTree"), "zyplus::TreeDown"),
             ("left", Some("ZyplusTree"), "zyplus::TreeLeft"),
             ("right", Some("ZyplusTree"), "zyplus::TreeRight"),
-            ("enter", Some("ZyplusTree"), "zyplus::TreeActivate"),
+            ("shift-up", Some("ZyplusTree"), "zyplus::TreeSelectUp"),
+            ("shift-down", Some("ZyplusTree"), "zyplus::TreeSelectDown"),
+            ("cmd-down", Some("ZyplusTree"), "zyplus::TreeSelectFocused"),
+            ("cmd-a", Some("ZyplusTree"), "zyplus::TreeSelectAll"),
+            ("home", Some("ZyplusTree"), "zyplus::TreeFirst"),
+            ("end", Some("ZyplusTree"), "zyplus::TreeLast"),
+            ("pageup", Some("ZyplusTree"), "zyplus::TreePageUp"),
+            ("pagedown", Some("ZyplusTree"), "zyplus::TreePageDown"),
+            ("space", Some("ZyplusTree"), "zyplus::TreeToggle"),
+            ("enter", Some("ZyplusTree"), "zyplus::TreeRename"),
             ("f2", Some("ZyplusTree"), "zyplus::TreeRename"),
             // Zyplus find / overlay
             ("cmd-g", Some("Zyplus"), "zyplus::FindNext"),
