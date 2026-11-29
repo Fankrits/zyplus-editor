@@ -571,6 +571,30 @@ fn kind_for_scope(name: &str) -> Option<TokenKind> {
         .map(|(_, kind)| *kind)
 }
 
+/// Loads the grammars and compiles the first rules of `language` on a background
+/// thread, so the first time an editor colours text it does not stall the UI
+/// (decoding the default grammar set and compiling its regexes takes a noticeable
+/// moment, seconds in a debug build). Cheap to call again: it runs once per language.
+pub fn prewarm(language: &'static str) {
+    static DONE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    {
+        let Ok(mut done) = DONE.lock() else { return };
+        if done.contains(&language) {
+            return;
+        }
+        done.push(language);
+    }
+    let _ = std::thread::Builder::new()
+        .name("highlight-prewarm".into())
+        .spawn(move || {
+            if let Some(mut cache) = LineCache::new(language) {
+                // Walk a few typical lines so the grammar's main contexts are compiled.
+                let sample = "# Title\n\nSome *text*, `code` and [a link](https://example.com).\n\n- item\n\n```rust\nfn main() {}\n```\n";
+                cache.lines(sample, 0, 10);
+            }
+        });
+}
+
 fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
     SET.get_or_init(SyntaxSet::load_defaults_newlines)

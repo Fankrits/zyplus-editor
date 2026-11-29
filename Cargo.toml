@@ -67,6 +67,11 @@ osx_info_plist_exts = ["bundle/macos-document-types.plist"]
 minisign = "0.10"
 resvg = { version = "0.45", default-features = false }
 
+# `cargo run` builds: dependencies (gpui text shaping, syntect, image decoding) at full
+# optimisation, since unoptimised they make the editor stutter; this crate stays quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 3
+
 # Smaller binary and faster startup. Thin LTO keeps CI release builds reasonable.
 [profile.release]
 lto = "thin"

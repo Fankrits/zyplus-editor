@@ -1217,6 +1217,16 @@ impl Zyplus {
             return;
         }
         let kind = view_kind::kind_for_path(path, |id| self.extension_enabled(id));
+        if let ViewKind::Markdown {
+            language: Some(language),
+        }
+        | ViewKind::Text {
+            language: Some(language),
+        } = kind
+        {
+            // The first coloured frame would otherwise stall on loading the grammars.
+            highlight::prewarm(language);
+        }
         let wanted = match mode {
             Some(stored) => view_kind::normalize_mode(kind, stored),
             None => view_kind::default_mode(kind),
