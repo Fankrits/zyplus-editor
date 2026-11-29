@@ -8,7 +8,7 @@
 set -u
 BIN=${BIN:-/target/release/zyplus-gpui}
 SAMPLES=${SAMPLES:-8}
-export HOME=/tmp/h-$$ TMPDIR=/tmp/t-$$ ZYPLUS_RICH_TIMING=1
+export HOME=/tmp/h-$$ TMPDIR=/tmp/t-$$ ZYPLUS_RICH_TIMING=1 ZYPLUS_REDUCE_MOTION=1
 mkdir -p "$HOME" "$TMPDIR"
 SCRIPT=$1; shift
 ZYPLUS_TEST_SCRIPT=$SCRIPT xvfb-run -a -s "-screen 0 1280x800x24" "$BIN" "$@" > "$TMPDIR/app.log" 2>&1 &

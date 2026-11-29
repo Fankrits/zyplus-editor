@@ -134,6 +134,8 @@ def run_app_once(
     env = os.environ.copy()
     env["HOME"] = str(home_dir)
     env["TMPDIR"] = str(tmp_dir)
+    # No half-faded frames in screenshots or state dumps.
+    env["ZYPLUS_REDUCE_MOTION"] = "1"
     if extra_env:
         env.update(extra_env)
     if shim_bin_dir is not None:

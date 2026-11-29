@@ -70,6 +70,10 @@ pub const SIDEBAR_DEFAULT_LEFT_PAD: f32 = 12.0;
 pub const TAB_BAR_DEFAULT_LEFT_PAD: f32 = 8.0;
 pub const FULLSCREEN_DEFAULT_LEFT_PAD: f32 = 12.0;
 
+/// The logo / sidebar-toggle button and the logo glyph inside it.
+pub const SIDEBAR_TOGGLE_SIZE: f32 = 28.0;
+pub const SIDEBAR_LOGO_WIDTH: f32 = 16.0;
+
 /// A window caption button drawn by the app when the OS does not draw one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -165,12 +169,19 @@ impl Chrome {
         }
     }
 
-    pub fn collapsed_tab_bar_left_pad(&self) -> f32 {
-        if self.left_inset > 0.0 {
-            self.left_inset
-        } else {
-            TAB_BAR_DEFAULT_LEFT_PAD
-        }
+    /// Left edge of the logo / sidebar toggle. It is drawn as an overlay at this
+    /// fixed spot, so it stays put while the sidebar slides under it. The logo
+    /// is centred in the button, so the logo itself keeps `sidebar_left_pad`.
+    pub fn sidebar_toggle_left(&self) -> f32 {
+        self.sidebar_left_pad() - (SIDEBAR_TOGGLE_SIZE - SIDEBAR_LOGO_WIDTH) / 2.0
+    }
+
+    /// Left padding of the tab bar when the sidebar is `sidebar_width` wide:
+    /// the default when the sidebar is open, and clear of the toggle (and the
+    /// macOS traffic lights) as it closes.
+    pub fn tab_bar_left_pad(&self, sidebar_width: f32) -> f32 {
+        (self.sidebar_toggle_left() + SIDEBAR_TOGGLE_SIZE + 4.0 - sidebar_width)
+            .max(TAB_BAR_DEFAULT_LEFT_PAD)
     }
 
     pub fn fullscreen_left_pad(&self) -> f32 {
@@ -800,7 +811,10 @@ mod tests {
             );
             assert_eq!(chrome.left_inset, 84.0);
             assert_eq!(chrome.sidebar_left_pad(), 84.0);
-            assert_eq!(chrome.collapsed_tab_bar_left_pad(), 84.0);
+            assert_eq!(chrome.sidebar_toggle_left(), 78.0);
+            // Collapsed: clear of the traffic lights and the toggle. Open: default.
+            assert_eq!(chrome.tab_bar_left_pad(0.0), 110.0);
+            assert_eq!(chrome.tab_bar_left_pad(264.0), TAB_BAR_DEFAULT_LEFT_PAD);
             assert_eq!(chrome.fullscreen_left_pad(), 84.0);
             assert!(chrome.right_controls.is_empty());
             assert!(!chrome.shows_window_controls());
@@ -826,10 +840,8 @@ mod tests {
         let windowed = chrome_for(Os::Windows, WindowDecorationState::default());
         assert_eq!(windowed.left_inset, 0.0);
         assert_eq!(windowed.sidebar_left_pad(), SIDEBAR_DEFAULT_LEFT_PAD);
-        assert_eq!(
-            windowed.collapsed_tab_bar_left_pad(),
-            TAB_BAR_DEFAULT_LEFT_PAD
-        );
+        assert_eq!(windowed.tab_bar_left_pad(0.0), 38.0);
+        assert_eq!(windowed.tab_bar_left_pad(264.0), TAB_BAR_DEFAULT_LEFT_PAD);
         assert_eq!(windowed.fullscreen_left_pad(), FULLSCREEN_DEFAULT_LEFT_PAD);
         assert_eq!(
             windowed.right_controls,
@@ -869,10 +881,8 @@ mod tests {
         );
         assert_eq!(chrome.left_inset, 0.0);
         assert_eq!(chrome.sidebar_left_pad(), SIDEBAR_DEFAULT_LEFT_PAD);
-        assert_eq!(
-            chrome.collapsed_tab_bar_left_pad(),
-            TAB_BAR_DEFAULT_LEFT_PAD
-        );
+        assert_eq!(chrome.tab_bar_left_pad(0.0), 38.0);
+        assert_eq!(chrome.tab_bar_left_pad(264.0), TAB_BAR_DEFAULT_LEFT_PAD);
         assert_eq!(chrome.fullscreen_left_pad(), FULLSCREEN_DEFAULT_LEFT_PAD);
         assert!(chrome.right_controls.is_empty());
         assert!(!chrome.shows_window_controls());

@@ -26,6 +26,7 @@
     clippy::needless_range_loop
 )]
 
+mod anim;
 mod app_icon;
 mod chart;
 mod csv_view;
@@ -68,7 +69,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    actions, div, px, rgb, rgba, size, AnyElement, App, Application, Bounds, ClipboardItem,
+    actions, div, px, rgb, size, AnimationExt, AnyElement, App, Application, Bounds, ClipboardItem,
     Context, Div, Entity, FocusHandle, Focusable, FontWeight, MouseButton, PathPromptOptions, Rgba,
     ScrollHandle, SharedString, Stateful, Window, WindowControlArea, WindowOptions,
 };
@@ -511,6 +512,10 @@ struct Zyplus {
     tabs: Vec<Tab>,
     active: Option<String>,
     sidebar_collapsed: bool,
+    /// How open the sidebar is, 0..=1, gliding toward `sidebar_collapsed`.
+    sidebar_anim: anim::Eased,
+    /// Hover amount of the logo / sidebar toggle, 0..=1.
+    toggle_hover: anim::Eased,
     default_folder: Option<String>,
     error: Option<SharedString>,
     focus_placed: bool,
@@ -875,6 +880,8 @@ impl Zyplus {
             tabs: Vec::new(),
             active: None,
             sidebar_collapsed: false,
+            sidebar_anim: anim::Eased::new(1.0, SIDEBAR_ANIM_MS),
+            toggle_hover: anim::Eased::new(0.0, 140),
             default_folder: None,
             error: None,
             focus_placed: false,
@@ -939,6 +946,8 @@ impl Zyplus {
             this.glass = glass;
             this.autosave = stored.autosave;
             this.sidebar_collapsed = stored.sidebar_collapsed;
+            this.sidebar_anim
+                .snap(if stored.sidebar_collapsed { 0.0 } else { 1.0 });
             this.default_folder = stored.default_folder;
             this.disabled_extensions = stored.disabled_extensions.into_iter().collect();
 
@@ -3052,7 +3061,16 @@ impl Zyplus {
     }
 
     fn toggle_sidebar_action(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_sidebar(cx);
+    }
+
+    /// Slides the sidebar open or shut (the width eases in `render`).
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.sidebar_anim.set(
+            if self.sidebar_collapsed { 0.0 } else { 1.0 },
+            Instant::now(),
+        );
         self.persist();
         cx.notify();
     }
@@ -3222,6 +3240,58 @@ impl Zyplus {
             )
     }
 
+    /// The logo that turns into the sidebar toggle on hover. It is drawn over
+    /// the top-left of the window at a fixed spot, so it stays put while the
+    /// sidebar slides open or shut beneath it.
+    fn render_sidebar_toggle(
+        &self,
+        theme: &Theme,
+        chrome: &window_chrome::Chrome,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let hover = self.toggle_hover.value(Instant::now());
+        let size = window_chrome::SIDEBAR_TOGGLE_SIZE;
+        div()
+            .id("toggle-sidebar")
+            .absolute()
+            .top(px((window_chrome::TOP_BAR_HEIGHT - size) / 2.0))
+            .left(px(chrome.sidebar_toggle_left()))
+            .w(px(size))
+            .h(px(size))
+            .rounded_full()
+            .cursor_pointer()
+            .occlude()
+            .bg(Rgba {
+                a: theme.hover.a * hover,
+                ..theme.hover
+            })
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.toggle_hover
+                    .set(if *hovered { 1.0 } else { 0.0 }, Instant::now());
+                cx.notify();
+            }))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+            .child(
+                gpui::svg()
+                    .path(app_icon::LOGO_PATH)
+                    .absolute()
+                    .top(px((size - 14.0) / 2.0))
+                    .left(px((size - window_chrome::SIDEBAR_LOGO_WIDTH) / 2.0))
+                    .w(px(window_chrome::SIDEBAR_LOGO_WIDTH))
+                    .h(px(14.0))
+                    .opacity(1.0 - hover)
+                    .text_color(theme.fg),
+            )
+            .child(
+                app_icon::icon("sidebar-left", 16.0)
+                    .absolute()
+                    .top(px((size - 16.0) / 2.0))
+                    .left(px((size - 16.0) / 2.0))
+                    .opacity(hover)
+                    .text_color(theme.fg),
+            )
+    }
+
     fn render_sidebar(
         &mut self,
         theme: &Theme,
@@ -3272,16 +3342,12 @@ impl Zyplus {
                         .items_center()
                         .gap_2()
                         .min_w(px(0.0))
-                        .pl(px(chrome.sidebar_left_pad())),
+                        // Room for the logo / sidebar toggle, which is drawn over
+                        // this spot by `render_sidebar_toggle`.
+                        .pl(px(chrome.sidebar_left_pad()
+                            + window_chrome::SIDEBAR_LOGO_WIDTH
+                            + 8.0)),
                     chrome,
-                )
-                .child(
-                    gpui::svg()
-                        .path(app_icon::LOGO_PATH)
-                        .w(px(16.0))
-                        .h(px(14.0))
-                        .flex_shrink_0()
-                        .text_color(theme.fg),
                 )
                 .child(
                     div()
@@ -3474,6 +3540,7 @@ impl Zyplus {
                     let new_file_dir = row.id.clone();
                     let new_folder_dir = row.id.clone();
                     let hover_group = group.clone();
+                    let enter_id = SharedString::from(format!("row-in-{}", row.id));
                     div()
                         .id(SharedString::from(format!("row-{}", row.id)))
                         .group(group)
@@ -3632,6 +3699,7 @@ impl Zyplus {
                                     )),
                             )
                         })
+                        .with_animation(enter_id, anim::enter(180), |el, t| el.opacity(t))
                         .into_any_element()
                 }))
                 .into_any_element()
@@ -3668,7 +3736,7 @@ impl Zyplus {
         div()
             .flex()
             .flex_col()
-            .w(px(264.0))
+            .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
             .child(header)
@@ -3694,6 +3762,7 @@ impl Zyplus {
         &mut self,
         theme: &Theme,
         chrome: &window_chrome::Chrome,
+        sidebar_width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         let active_switch = self
@@ -3804,6 +3873,11 @@ impl Zyplus {
                             }))
                             .child(app_icon::icon("cancel01", 13.0).text_color(muted)),
                     )
+                    .with_animation(
+                        SharedString::from(format!("tab-in-{}", tab.path)),
+                        anim::enter(180),
+                        |el, t| el.opacity(t),
+                    )
                     .into_any_element()
             })
             .collect::<Vec<_>>();
@@ -3840,11 +3914,8 @@ impl Zyplus {
                     window.remove_window();
                 }
             });
-        let bar_left_pad = if self.sidebar_collapsed {
-            chrome.collapsed_tab_bar_left_pad()
-        } else {
-            window_chrome::TAB_BAR_DEFAULT_LEFT_PAD
-        };
+        // Clear of the logo / sidebar toggle while the sidebar is (nearly) shut.
+        let bar_left_pad = chrome.tab_bar_left_pad(sidebar_width);
 
         div()
             .flex()
@@ -3866,25 +3937,6 @@ impl Zyplus {
                     .h_full()
                     .pl(px(bar_left_pad))
                     .pr_2()
-                    .child(
-                        icon_button(
-                            theme,
-                            "toggle-sidebar",
-                            app_icon::icon("sidebar-left", 16.0).text_color(
-                                if self.sidebar_collapsed {
-                                    theme.muted
-                                } else {
-                                    theme.accent
-                                },
-                            ),
-                            28.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar_collapsed = !this.sidebar_collapsed;
-                            this.persist();
-                            cx.notify();
-                        })),
-                    )
                     .child(
                         div()
                             .id("tab-strip")
@@ -4373,7 +4425,10 @@ impl Zyplus {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .children(items);
+            .children(items)
+            .with_animation("menu-in", anim::enter(130), move |el, t| {
+                el.top(px(top - (1.0 - t) * 6.0)).opacity(t)
+            });
 
         Some(
             div()
@@ -4409,7 +4464,7 @@ impl Zyplus {
         )
     }
 
-    fn render_modal(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn render_modal(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let modal = self.modal.clone()?;
         let card: Div = match modal {
             Modal::Rename {
@@ -4767,7 +4822,6 @@ impl Zyplus {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgba(0x00000040))
                 // Occlude so wheel/hover events stop here instead of scrolling the
                 // editor and tree behind the dialog.
                 .occlude()
@@ -4778,7 +4832,20 @@ impl Zyplus {
                         cx.notify();
                     }),
                 )
-                .child(card),
+                .child(card.relative().with_animation(
+                    "modal-card-in",
+                    anim::enter(200),
+                    |el, t| el.top(px((1.0 - t) * 12.0)).opacity(t),
+                ))
+                .with_animation("modal-backdrop-in", anim::enter(180), |el, t| {
+                    el.bg(Rgba {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.25 * t,
+                    })
+                })
+                .into_any_element(),
         )
     }
 
@@ -5727,6 +5794,9 @@ fn mode_icon(mode: &str) -> &'static str {
 const PANEL_RADIUS: f32 = window_chrome::PANEL_RADIUS;
 const PANEL_GAP: f32 = 8.0;
 
+/// Full width of the sidebar, and how long it takes to slide open or shut.
+const SIDEBAR_WIDTH: f32 = 264.0;
+const SIDEBAR_ANIM_MS: u64 = 260;
 /// The editor panel: `content` on a rounded card floating over the window frame.
 ///
 /// gpui clips `overflow_hidden` to a rectangle, so on opaque themes a
@@ -5736,7 +5806,13 @@ const PANEL_GAP: f32 = 8.0;
 /// translucent frame itself) would bleed or double-composite; instead we omit
 /// the ring and keep every child that touches a panel corner rounded or
 /// transparent so `card`'s own rounded background forms the clean arc.
-fn rounded_panel(card: Rgba, frame: Rgba, glass: bool, left_gap: f32, content: Div) -> Div {
+fn rounded_panel(
+    card: Rgba,
+    frame: Rgba,
+    glass: bool,
+    left_gap: f32,
+    content: impl IntoElement,
+) -> Div {
     const RING: f32 = 24.0;
     div()
         .relative()
@@ -5991,6 +6067,7 @@ impl Zyplus {
                     .absolute()
                     .left(px(0.0))
                     .top(px(0.0))
+                    .with_animation("welcome-in", anim::enter(320), |el, t| el.opacity(t))
                     .into_any_element(),
             )
         } else {
@@ -6018,15 +6095,56 @@ impl Zyplus {
             window.set_window_title(&title);
         }
 
-        let sidebar_visible = !self.sidebar_collapsed;
-        let sidebar = if self.sidebar_collapsed {
+        // How open the sidebar is right now: it glides, so the width, the panel
+        // gap and the tab bar padding are all derived from this one value.
+        let now = Instant::now();
+        let sidebar_open = self.sidebar_anim.value(now);
+        if !self.sidebar_anim.settled(now) || !self.toggle_hover.settled(now) {
+            window.request_animation_frame();
+        }
+        let sidebar_width = SIDEBAR_WIDTH * sidebar_open;
+        let sidebar = if sidebar_open <= 0.0 && self.sidebar_collapsed {
             None
         } else {
-            Some(self.render_sidebar(&theme, &chrome, cx).into_any_element())
+            // The sidebar keeps its full width inside a clipping box that
+            // narrows, so it is revealed (and slides a little) instead of
+            // reflowing while it moves.
+            let inner = self
+                .render_sidebar(&theme, &chrome, cx)
+                .ml(px(-(1.0 - sidebar_open) * 40.0))
+                .when(sidebar_open < 1.0, |el| el.opacity(sidebar_open));
+            Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w(px(sidebar_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(inner)
+                    .into_any_element(),
+            )
         };
-        let tab_bar = self.render_tab_bar(&theme, &chrome, cx);
-        let body = self.render_body(&theme, cx);
-        let error_banner = self.render_error(&theme, cx);
+        let toggle = if welcome_up {
+            None
+        } else {
+            Some(self.render_sidebar_toggle(&theme, &chrome, cx))
+        };
+        let tab_bar = self.render_tab_bar(&theme, &chrome, sidebar_width, cx);
+        // A new tab or view mode fades its content in.
+        let body_key = SharedString::from(format!(
+            "body-{}-{}",
+            self.active.as_deref().unwrap_or(""),
+            self.active_tab().map(|tab| tab.mode.as_str()).unwrap_or("")
+        ));
+        let body =
+            self.render_body(&theme, cx)
+                .with_animation(body_key, anim::enter(160), |el, t| {
+                    el.opacity(0.4 + 0.6 * t)
+                });
+        let error_banner = self.render_error(&theme, cx).map(|banner| {
+            banner.with_animation("error-in", anim::enter(180), |el, t| el.opacity(t))
+        });
         let menu = self.render_menu(&theme, window.viewport_size(), cx);
         let modal = self.render_modal(&theme, cx);
         let fullscreen = self.render_fullscreen(&theme, window.viewport_size(), &chrome, cx);
@@ -6136,19 +6254,18 @@ impl Zyplus {
                                 theme.bg,
                                 theme.frame_bg,
                                 theme.glass,
-                                if sidebar_visible {
-                                    PANEL_GAP / 2.0
-                                } else {
-                                    PANEL_GAP
-                                },
+                                anim::lerp(PANEL_GAP, PANEL_GAP / 2.0, sidebar_open),
                                 body,
                             )),
                     ),
             )
+            .children(toggle)
             .children(error_banner)
             .children(menu)
             .children(modal)
-            .children(fullscreen)
+            .children(fullscreen.map(|view| {
+                view.with_animation("fullscreen-in", anim::enter(200), |el, t| el.opacity(t))
+            }))
             .children(welcome)
             .children(welcome_chrome)
             .into_any_element();
