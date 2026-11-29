@@ -1483,18 +1483,13 @@ impl Zyplus {
     fn move_into(&mut self, paths_to_move: &[String], dest_dir: &str, cx: &mut Context<Self>) {
         let mut moved = false;
         let mut failure: Option<String> = None;
-        for src in paths_to_move {
-            if self.roots.iter().any(|root| root == src) || src == dest_dir {
-                continue;
-            }
-            // A folder cannot be dropped inside itself.
-            if paths::is_under(dest_dir, src) {
+        // A folder and a file inside it can both be selected: the file travels
+        // with the folder, so moving it on its own would fail (it is gone).
+        for src in &paths::top_level(paths_to_move) {
+            if self.roots.iter().any(|root| root == src) || !paths::can_move_into(src, dest_dir) {
                 continue;
             }
             let new_path = paths::display_join(dest_dir, &paths::basename_of(src));
-            if new_path == *src {
-                continue;
-            }
             match tree::rename_path(src, &new_path) {
                 Ok(()) => {
                     self.remap_paths(src, &new_path, cx);
@@ -1741,13 +1736,15 @@ impl Zyplus {
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
         // Project roots are closed, never deleted from disk.
-        let paths: Vec<String> = self
-            .selected
-            .iter()
-            .filter(|path| !self.roots.iter().any(|root| root == *path))
-            .filter(|path| tree::find_tree_node(&self.tree, path).is_some())
-            .cloned()
-            .collect();
+        let paths: Vec<String> = paths::top_level(
+            &self
+                .selected
+                .iter()
+                .filter(|path| !self.roots.iter().any(|root| root == *path))
+                .filter(|path| tree::find_tree_node(&self.tree, path).is_some())
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
         if paths.is_empty() {
             return;
         }
@@ -3301,6 +3298,7 @@ impl Zyplus {
         let rows = tree::visible_rows(&self.tree, &self.open_folders);
         let active = self.active.clone();
         let selected_rows: BTreeSet<String> = self.selected.iter().cloned().collect();
+        let root_ids: BTreeSet<String> = self.roots.iter().cloned().collect();
 
         let update_pill = self.update_status.pill_label().map(|label| {
             div()
@@ -3540,6 +3538,11 @@ impl Zyplus {
                     let new_file_dir = row.id.clone();
                     let new_folder_dir = row.id.clone();
                     let hover_group = group.clone();
+                    let over_dir = row.id.clone();
+                    let drop_bg = Rgba {
+                        a: 0.30,
+                        ..theme.accent
+                    };
                     let enter_id = SharedString::from(format!("row-in-{}", row.id));
                     div()
                         .id(SharedString::from(format!("row-{}", row.id)))
@@ -3560,16 +3563,24 @@ impl Zyplus {
                         .when(is_selected && !is_active, |el| el.bg(selected_bg))
                         .when(!is_active, |el| el.hover(move |style| style.bg(hover_bg)))
                         .when(!is_root, |el| {
-                            let ghost = if is_selected && selected_rows.len() > 1 {
-                                format!("{} items", selected_rows.len())
-                            } else {
-                                name.clone()
-                            };
+                            // Dragging a selected row drags the whole selection (without
+                            // project roots, and without items already inside a dragged folder).
                             let drag_paths: Vec<String> = if is_selected && selected_rows.len() > 1
                             {
-                                selected_rows.iter().cloned().collect()
+                                paths::top_level(
+                                    &selected_rows
+                                        .iter()
+                                        .filter(|path| !root_ids.contains(*path))
+                                        .cloned()
+                                        .collect::<Vec<_>>(),
+                                )
                             } else {
                                 vec![row_id.clone()]
+                            };
+                            let ghost = if drag_paths.len() > 1 {
+                                format!("{} items", drag_paths.len())
+                            } else {
+                                name.clone()
                             };
                             let ghost_theme = *theme;
                             el.on_drag(
@@ -3585,15 +3596,43 @@ impl Zyplus {
                             )
                         })
                         .when(is_folder, |el| {
-                            el.on_drop(cx.listener(move |this, dragged: &DragPath, _, cx| {
-                                this.move_into(&dragged.paths, &drop_dir, cx);
-                            }))
+                            // Lights up only when the drop would actually move something.
+                            el.drag_over::<DragPath>(move |style, drag, _, _| {
+                                if drag
+                                    .paths
+                                    .iter()
+                                    .any(|src| paths::can_move_into(src, &over_dir))
+                                {
+                                    style.bg(drop_bg)
+                                } else {
+                                    style
+                                }
+                            })
+                            .on_drop(cx.listener(
+                                move |this, dragged: &DragPath, _, cx| {
+                                    this.move_into(&dragged.paths, &drop_dir, cx);
+                                },
+                            ))
                         })
                         .on_mouse_down(MouseButton::Left, {
                             let select_id = row_id.clone();
                             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.refocus_editor = false;
                                 window.focus(&this.tree_focus);
+                                // Pressing a row that is already part of a multi-selection
+                                // keeps the selection, so the drag that may follow carries all
+                                // of it. A plain click (no drag) collapses it in `on_click`.
+                                let plain = !event.modifiers.shift
+                                    && !event.modifiers.secondary()
+                                    && !event.modifiers.alt;
+                                if plain
+                                    && this.selected.len() > 1
+                                    && this.selected.contains(&select_id)
+                                {
+                                    this.selection_anchor = Some(select_id.clone());
+                                    cx.notify();
+                                    return;
+                                }
                                 this.select_row(&select_id, &event.modifiers, cx);
                             })
                         })
@@ -3605,6 +3644,11 @@ impl Zyplus {
                                 };
                                 if modifiers.shift || modifiers.secondary() || modifiers.alt {
                                     return;
+                                }
+                                // The click ended without a drag: now a multi-selection
+                                // narrows to the clicked row.
+                                if this.selected.len() > 1 {
+                                    this.select_row(&row_id, &gpui::Modifiers::default(), cx);
                                 }
                                 let double = this.register_row_click(&row_id);
                                 if is_folder {
@@ -3785,8 +3829,11 @@ impl Zyplus {
                 let drag_title = tab.title.clone();
                 let drop_path = tab.path.clone();
                 let ghost_theme = *theme;
+                let drop_group = SharedString::from(format!("tab-drop-{}", tab.path));
                 div()
                     .id(SharedString::from(format!("tab-{}", tab.path)))
+                    .group(drop_group.clone())
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -3833,6 +3880,19 @@ impl Zyplus {
                                 cx,
                             );
                         }),
+                    )
+                    .child(
+                        // Where the dragged tab will land: just before this one.
+                        div()
+                            .absolute()
+                            .left(px(-3.0))
+                            .top(px(4.0))
+                            .w(px(2.0))
+                            .h(px(20.0))
+                            .rounded(px(1.0))
+                            .bg(accent)
+                            .opacity(0.0)
+                            .group_drag_over::<DragTab>(drop_group, |style| style.opacity(1.0)),
                     )
                     .children(if tab.dirty {
                         Some(

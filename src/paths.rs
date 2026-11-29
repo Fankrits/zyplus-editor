@@ -235,9 +235,60 @@ fn explain_fs_error_for(err: &str, path: &str, os: Os) -> String {
     }
 }
 
+/// `paths` without duplicates and without any path inside another one in the
+/// list (a folder and a file in it were both selected): acting on the folder
+/// already covers the file. Order is kept.
+pub fn top_level(paths: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in paths {
+        let nested = paths
+            .iter()
+            .any(|other| other != path && is_under(path, other));
+        if !nested && !out.contains(path) {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+/// Whether moving `src` into folder `dest_dir` would change anything: not into
+/// itself or one of its own subfolders, and not into the folder it is in.
+pub fn can_move_into(src: &str, dest_dir: &str) -> bool {
+    !is_under(dest_dir, src) && display_join(dest_dir, &basename_of(src)) != src
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn owned(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn top_level_drops_nested_and_duplicate_paths() {
+        let picked = owned(&["/p/a", "/p/a/x.md", "/p/b.md", "/p/a/sub/y.md", "/p/b.md"]);
+        assert_eq!(top_level(&picked), owned(&["/p/a", "/p/b.md"]));
+        // A sibling that merely shares a name prefix is not nested.
+        assert_eq!(
+            top_level(&owned(&["/p/a", "/p/ab.md"])),
+            owned(&["/p/a", "/p/ab.md"])
+        );
+        assert!(top_level(&[]).is_empty());
+    }
+
+    #[test]
+    fn can_move_into_rejects_no_ops_and_cycles() {
+        assert!(can_move_into("/p/a.md", "/p/docs"));
+        assert!(can_move_into("/p/docs/a.md", "/p"));
+        // Already in that folder.
+        assert!(!can_move_into("/p/docs/a.md", "/p/docs"));
+        // A folder into itself or its own subfolder.
+        assert!(!can_move_into("/p/docs", "/p/docs"));
+        assert!(!can_move_into("/p/docs", "/p/docs/sub"));
+        // A folder next to one that shares its name prefix is fine.
+        assert!(can_move_into("/p/docs", "/p/docs2"));
+    }
 
     #[test]
     fn basenames_and_dirnames() {
