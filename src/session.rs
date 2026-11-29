@@ -46,6 +46,9 @@ pub struct Session {
     pub glass: bool,
     /// Built-in extensions the user turned off (ids: json, csv, chart, codefiles).
     pub disabled_extensions: Vec<String>,
+    /// Manual order of a folder's entries, by folder path: names listed here come
+    /// first, in this order; anything else follows in the default order.
+    pub folder_order: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Session {
@@ -61,6 +64,7 @@ impl Default for Session {
             theme: String::new(),
             glass: default_glass(),
             disabled_extensions: Vec::new(),
+            folder_order: std::collections::BTreeMap::new(),
         }
     }
 }

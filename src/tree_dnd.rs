@@ -4,9 +4,9 @@
 //! Each row is split into zones by the pointer height: the middle half of a
 //! folder drops *into* it (the folder is highlighted); the top or bottom of a
 //! row drops *between* rows, and the pointer's horizontal position picks how
-//! far out the drop lands (a line drawn at that indent). On a file system the
-//! order inside a folder is fixed, so only the destination folder matters; the
-//! line shows which folder that is.
+//! far out the drop lands (a line drawn at that indent). A drop between rows
+//! names a folder and a slot among its children, so rows can be reordered
+//! inside one folder as well as moved to another.
 //!
 //! Pure functions over row shapes, so the zones are unit-tested without a window.
 
@@ -32,6 +32,10 @@ pub struct Computed {
     /// Row index of the destination folder; `None` is above all project roots,
     /// where nothing can be dropped.
     pub parent: Option<usize>,
+    /// The slot among the destination's children, counted with the dragged rows
+    /// still in place (react-arborist's `index`). `None` drops into a highlighted
+    /// folder without choosing a slot.
+    pub index: Option<usize>,
     pub cursor: Cursor,
 }
 
@@ -41,9 +45,20 @@ fn parent_of(rows: &[RowShape], index: usize) -> Option<usize> {
     (0..index).rev().find(|&row| rows[row].depth < depth)
 }
 
-/// The folder a drop at `level` next to `node` lands in: climb out of `node`
-/// while the pointer is further left than its indent.
-fn walk_up_from(rows: &[RowShape], node: usize, level: usize) -> Option<usize> {
+/// Position of `row` among its parent's children: the rows before it that share
+/// its depth and parent.
+pub fn child_index(rows: &[RowShape], row: usize) -> usize {
+    let depth = rows[row].depth;
+    (0..row)
+        .rev()
+        .take_while(|&before| rows[before].depth >= depth)
+        .filter(|&before| rows[before].depth == depth)
+        .count()
+}
+
+/// The drop next to `node` at `level`: climb out of `node` while the pointer is
+/// further left than its indent, then land just after the row reached.
+fn walk_up_from(rows: &[RowShape], node: usize, level: usize) -> (Option<usize>, usize) {
     let mut drop = node;
     while let Some(parent) = parent_of(rows, drop) {
         if rows[drop].depth > level {
@@ -52,7 +67,7 @@ fn walk_up_from(rows: &[RowShape], node: usize, level: usize) -> Option<usize> {
             break;
         }
     }
-    parent_of(rows, drop)
+    (parent_of(rows, drop), child_index(rows, drop) + 1)
 }
 
 /// `n` limited to `min..=max`; when the range is inverted, `min` wins.
@@ -112,6 +127,7 @@ pub fn compute_drop(
         if rows[node].is_folder && in_middle {
             return Computed {
                 parent: Some(node),
+                index: None,
                 cursor: Cursor::Highlight(node),
             };
         }
@@ -121,6 +137,7 @@ pub fn compute_drop(
     let Some(above) = above else {
         return Computed {
             parent: below.and_then(|row| parent_of(rows, row)),
+            index: Some(0),
             cursor: Cursor::Line { row: 0, level: 0 },
         };
     };
@@ -130,16 +147,20 @@ pub fn compute_drop(
         row: above + 1,
         level,
     };
+    let beside = |level: usize| {
+        let (parent, index) = walk_up_from(rows, above, level);
+        Computed {
+            parent,
+            index: Some(index),
+            cursor: line(level),
+        }
+    };
 
     // A file or a closed folder above the line: a sibling of it, or of one of
     // its ancestors, depending on how far left the pointer is.
     if !above_row.is_folder || !above_row.is_open {
         let below_level = below.map_or(0, |row| rows[row].depth);
-        let level = bound(hover_level, below_level, above_row.depth);
-        return Computed {
-            parent: walk_up_from(rows, above, level),
-            cursor: line(level),
-        };
+        return beside(bound(hover_level, below_level, above_row.depth));
     }
 
     // An open folder above the line: sliding right drops as its first child,
@@ -148,14 +169,33 @@ pub fn compute_drop(
     if level > above_row.depth {
         Computed {
             parent: Some(above),
+            index: Some(0),
             cursor: line(level),
         }
     } else {
-        Computed {
-            parent: walk_up_from(rows, above, level),
-            cursor: line(level),
-        }
+        beside(level)
     }
+}
+
+/// The new order of a folder's entries after `moved` (names, in the order they
+/// should appear) is dropped at slot `index`. `before` is the folder as it was
+/// shown, and `index` counts slots in that list with the dragged rows still in
+/// it, so every dragged row that sat before the slot shifts it one place left
+/// (`adjustMoveIndex` in react-arborist).
+pub fn reordered(before: &[String], moved: &[String], index: usize) -> Vec<String> {
+    let slot = index.min(before.len());
+    let shift = before[..slot]
+        .iter()
+        .filter(|name| moved.contains(name))
+        .count();
+    let mut order: Vec<String> = before
+        .iter()
+        .filter(|name| !moved.contains(name))
+        .cloned()
+        .collect();
+    let at = (slot - shift).min(order.len());
+    order.splice(at..at, moved.iter().cloned());
+    order
 }
 
 #[cfg(test)]
@@ -198,21 +238,53 @@ mod tests {
         ]
     }
 
+    fn names(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn child_index_counts_siblings_only() {
+        let rows = sample();
+        assert_eq!(child_index(&rows, 1), 0);
+        assert_eq!(child_index(&rows, 2), 0);
+        assert_eq!(child_index(&rows, 3), 1);
+        // `src` is the second child of root: docs' children do not count.
+        assert_eq!(child_index(&rows, 4), 1);
+        assert_eq!(child_index(&rows, 5), 2);
+    }
+
     #[test]
     fn middle_of_a_folder_highlights_it() {
         let rows = sample();
         let got = compute_drop(&rows, Some(4), 12.0, H, 40.0, INDENT);
         assert_eq!(got.parent, Some(4));
+        assert_eq!(got.index, None);
         assert_eq!(got.cursor, Cursor::Highlight(4));
     }
 
     #[test]
-    fn bottom_half_of_a_file_drops_next_to_it_in_its_folder() {
+    fn bottom_half_of_a_file_drops_after_it_in_its_folder() {
         let rows = sample();
         // Lower half of a.md, pointer over its own indent (level 2).
         let got = compute_drop(&rows, Some(2), 20.0, H, 3.0 * INDENT, INDENT);
         assert_eq!(got.parent, Some(1));
+        assert_eq!(got.index, Some(1));
         assert_eq!(got.cursor, Cursor::Line { row: 3, level: 2 });
+    }
+
+    #[test]
+    fn top_half_of_a_file_drops_before_it() {
+        let rows = sample();
+        // Upper half of b.md: the line sits between a.md and b.md.
+        let got = compute_drop(&rows, Some(3), 3.0, H, 3.0 * INDENT, INDENT);
+        assert_eq!(got.parent, Some(1));
+        assert_eq!(got.index, Some(1));
+        assert_eq!(got.cursor, Cursor::Line { row: 3, level: 2 });
+        // Upper half of a.md: before the first child.
+        let first = compute_drop(&rows, Some(2), 3.0, H, 3.0 * INDENT, INDENT);
+        assert_eq!(first.parent, Some(1));
+        assert_eq!(first.index, Some(0));
+        assert_eq!(first.cursor, Cursor::Line { row: 2, level: 2 });
     }
 
     #[test]
@@ -222,10 +294,12 @@ mod tests {
         // line can be at level 1 or 2. Pointer at the far left → level 1.
         let got = compute_drop(&rows, Some(3), 20.0, H, 0.0, INDENT);
         assert_eq!(got.parent, Some(0));
+        assert_eq!(got.index, Some(1), "right after docs, before src");
         assert_eq!(got.cursor, Cursor::Line { row: 4, level: 1 });
-        // Pointer further right → stays inside docs.
+        // Pointer further right → stays inside docs, after b.md.
         let got = compute_drop(&rows, Some(3), 20.0, H, 3.0 * INDENT, INDENT);
         assert_eq!(got.parent, Some(1));
+        assert_eq!(got.index, Some(2));
         assert_eq!(got.cursor, Cursor::Line { row: 4, level: 2 });
     }
 
@@ -235,10 +309,12 @@ mod tests {
         // Bottom edge of the open `docs` folder: right → first child of docs.
         let inside = compute_drop(&rows, Some(1), 23.0, H, 4.0 * INDENT, INDENT);
         assert_eq!(inside.parent, Some(1));
+        assert_eq!(inside.index, Some(0));
         assert_eq!(inside.cursor, Cursor::Line { row: 2, level: 2 });
-        // Left → a sibling of docs, i.e. inside root.
+        // Left → a sibling of docs, i.e. inside root, right after docs.
         let outside = compute_drop(&rows, Some(1), 23.0, H, 2.0 * INDENT, INDENT);
         assert_eq!(outside.parent, Some(0));
+        assert_eq!(outside.index, Some(1));
         assert_eq!(outside.cursor, Cursor::Line { row: 2, level: 1 });
         // All the way left → next to the project root, where nothing can land.
         let top = compute_drop(&rows, Some(1), 23.0, H, 0.0, INDENT);
@@ -253,14 +329,16 @@ mod tests {
         // Above `src` is b.md; the line sits between b.md and src.
         assert_eq!(got.cursor, Cursor::Line { row: 4, level: 1 });
         assert_eq!(got.parent, Some(0));
+        assert_eq!(got.index, Some(1));
     }
 
     #[test]
-    fn below_the_last_row_drops_next_to_the_last_row() {
+    fn below_the_last_row_drops_at_the_end_of_the_last_rows_folder() {
         let rows = sample();
         let got = compute_drop(&rows, None, 0.0, H, 2.0 * INDENT, INDENT);
         assert_eq!(got.cursor, Cursor::Line { row: 6, level: 1 });
         assert_eq!(got.parent, Some(0));
+        assert_eq!(got.index, Some(3));
     }
 
     #[test]
@@ -275,5 +353,58 @@ mod tests {
     fn empty_tree_has_nothing_to_drop_on() {
         let got = compute_drop(&[], None, 0.0, H, 0.0, INDENT);
         assert_eq!(got.parent, None);
+    }
+
+    #[test]
+    fn moving_one_entry_down_and_up_inside_a_folder() {
+        let before = names(&["a", "b", "c", "d"]);
+        // Drag `a` to the slot below `c` (slot 3): it lands between c and d.
+        assert_eq!(
+            reordered(&before, &names(&["a"]), 3),
+            names(&["b", "c", "a", "d"])
+        );
+        // Drag `d` to the very top.
+        assert_eq!(
+            reordered(&before, &names(&["d"]), 0),
+            names(&["d", "a", "b", "c"])
+        );
+        // Dropping just below itself (slot 1 for `a`) changes nothing.
+        assert_eq!(reordered(&before, &names(&["a"]), 1), before);
+        assert_eq!(reordered(&before, &names(&["a"]), 0), before);
+    }
+
+    #[test]
+    fn moving_several_entries_keeps_their_order_as_a_block() {
+        let before = names(&["a", "b", "c", "d", "e"]);
+        // `a` and `c` to the end: b d e a c.
+        assert_eq!(
+            reordered(&before, &names(&["a", "c"]), 5),
+            names(&["b", "d", "e", "a", "c"])
+        );
+        // `d` and `e` to the top.
+        assert_eq!(
+            reordered(&before, &names(&["d", "e"]), 0),
+            names(&["d", "e", "a", "b", "c"])
+        );
+        // `b` and `e` to slot 3 (between c and d): `b` sat before the slot, so it
+        // shifts one place left.
+        assert_eq!(
+            reordered(&before, &names(&["b", "e"]), 3),
+            names(&["a", "c", "b", "e", "d"])
+        );
+    }
+
+    #[test]
+    fn entries_arriving_from_another_folder_land_at_the_slot() {
+        let before = names(&["a", "b", "c"]);
+        assert_eq!(
+            reordered(&before, &names(&["x", "y"]), 1),
+            names(&["a", "x", "y", "b", "c"])
+        );
+        // A slot past the end appends.
+        assert_eq!(
+            reordered(&before, &names(&["x"]), 99),
+            names(&["a", "b", "c", "x"])
+        );
     }
 }

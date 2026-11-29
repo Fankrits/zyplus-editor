@@ -1,0 +1,56 @@
+# Selection with the mouse modifiers (click-row ... cmd|shift)
+focus tree
+state {out}/s1_initial.txt
+click-row {ws}/b.md
+click-row {ws}/d.md cmd
+click-row {ws}/e.md shift
+state {out}/s2_cmd_then_shift.txt
+click-row {ws}/b.md cmd
+state {out}/s3_cmd_deselects.txt
+click-row {ws}/a.md shift
+state {out}/s4_shift_range.txt
+
+# Keyboard: arrows move only the cursor, shift extends, delete asks, ctrl/cmd-a selects all
+click-row {ws}/a.md
+focus tree
+key down
+state {out}/s5_arrow_moves_cursor.txt
+key shift-down
+state {out}/s6_shift_arrow.txt
+key delete
+state {out}/s6b_delete_asks.txt
+key escape
+focus tree
+key cmd-a
+state {out}/s7_select_all.txt
+key home
+type s
+state {out}/s8_home_then_type_ahead.txt
+key space
+state {out}/s9_space_opens_folder.txt
+
+# Reorder inside one folder (the project root)
+drop-rows {ws}|5|{ws}/a.md
+state {out}/s10_reorder_one.txt
+click-row {ws}/d.md
+click-row {ws}/e.md cmd
+drop-rows {ws}|0|{ws}/d.md|{ws}/e.md
+state {out}/s11_reorder_two_to_top.txt
+
+# Move into another folder at a slot, then reorder there
+drop-rows {ws}/docs|1|{ws}/b.md|{ws}/c.md
+state {out}/s12_move_at_slot.txt
+drop-rows {ws}/docs|0|{ws}/docs/y.md
+state {out}/s13_reorder_in_subfolder.txt
+
+# A folder cannot go into itself
+drop-rows {ws}/docs|0|{ws}/docs
+state {out}/s14_cycle_rejected.txt
+
+# A folder moves with its contents; "into" drops without a slot
+drop-rows {ws}/docs|2|{ws}/src
+state {out}/s15_folder_moves.txt
+drop-rows {ws}/docs|into|{ws}/e.md
+state {out}/s16_drop_into.txt
+wait 300
+quit

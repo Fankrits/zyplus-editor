@@ -1,0 +1,16 @@
+# A drop where one name is already taken moves the rest and reports the first failure
+focus tree
+state {out}/s1_initial.txt
+drop-rows {ws}/docs|1|{ws}/a.md|{ws}/b.md
+state {out}/s2_collision.txt
+
+# A folder and a file inside it selected together: one delete entry, no failure midway
+click-row {ws}/docs cmd
+click-row {ws}/docs/x.md cmd
+focus tree
+key delete
+state {out}/s3_delete_dialog.txt
+dialog confirm
+state {out}/s4_deleted.txt
+wait 200
+quit

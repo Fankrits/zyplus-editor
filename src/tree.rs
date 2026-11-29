@@ -6,7 +6,7 @@
 //! up front cost one round trip per folder, and a `node_modules` or a build
 //! output made that tens of thousands.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -95,6 +95,28 @@ fn read_level(dir: &str, loaded: &BTreeSet<String>) -> Result<Vec<TreeNode>, Str
             }
         })
         .collect())
+}
+
+/// Puts the entries of every folder that has a manual order (`order`, by folder
+/// path) in that order: the listed names first, anything not listed after them
+/// in the order it already had. Names that no longer exist are ignored.
+pub fn apply_order(nodes: &mut [TreeNode], order: &BTreeMap<String, Vec<String>>) {
+    for node in nodes.iter_mut() {
+        let Some(children) = node.children.as_mut() else {
+            continue;
+        };
+        if let Some(names) = order.get(&node.id) {
+            let rank: HashMap<&str, usize> = names
+                .iter()
+                .enumerate()
+                .map(|(rank, name)| (name.as_str(), rank))
+                .collect();
+            // Stable: unlisted entries keep their relative (default) order.
+            children
+                .sort_by_key(|child| rank.get(child.name.as_str()).copied().unwrap_or(usize::MAX));
+        }
+        apply_order(children, order);
+    }
 }
 
 /// Replaces one folder's contents, sharing every subtree it did not touch.
@@ -351,6 +373,71 @@ pub fn duplicate_file(path: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn leaf(name: &str) -> TreeNode {
+        TreeNode {
+            id: format!("/p/{name}"),
+            name: name.to_string(),
+            is_folder: false,
+            children: Some(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn manual_order_lists_named_entries_first_and_keeps_the_rest_in_place() {
+        let mut nodes = vec![TreeNode {
+            id: "/p".into(),
+            name: "p".into(),
+            is_folder: true,
+            children: Some(vec![leaf("a.md"), leaf("b.md"), leaf("c.md"), leaf("d.md")]),
+        }];
+        let order = BTreeMap::from([(
+            "/p".to_string(),
+            // `gone.md` no longer exists; `a.md` and `d.md` are not listed.
+            vec![
+                "c.md".to_string(),
+                "gone.md".to_string(),
+                "b.md".to_string(),
+            ],
+        )]);
+        apply_order(&mut nodes, &order);
+        let names: Vec<&str> = nodes[0]
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(names, ["c.md", "b.md", "a.md", "d.md"]);
+    }
+
+    #[test]
+    fn manual_order_reaches_nested_folders_and_ignores_folders_without_one() {
+        let inner = TreeNode {
+            id: "/p/in".into(),
+            name: "in".into(),
+            is_folder: true,
+            children: Some(vec![leaf("x.md"), leaf("y.md")]),
+        };
+        let mut nodes = vec![TreeNode {
+            id: "/p".into(),
+            name: "p".into(),
+            is_folder: true,
+            children: Some(vec![inner, leaf("z.md")]),
+        }];
+        let order = BTreeMap::from([("/p/in".to_string(), vec!["y.md".to_string()])]);
+        apply_order(&mut nodes, &order);
+        let top = nodes[0].children.as_ref().unwrap();
+        assert_eq!(top[0].name, "in", "the outer folder had no manual order");
+        let inner: Vec<&str> = top[0]
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(inner, ["y.md", "x.md"]);
+    }
 
     fn scratch(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("zyplus-gpui-{name}-{}", std::process::id()));

@@ -1,0 +1,168 @@
+{
+  "description": "Sidebar multi-select (cmd/shift click, keys) and reordering rows inside a folder, moving at a slot, and persisting the order",
+  "fixtures": [
+    {
+      "src": "reorder_workspace",
+      "dst": "."
+    }
+  ],
+  "checks": [
+    {
+      "type": "state_equals",
+      "file": "s1_initial.txt",
+      "expected": {
+        "tree_rows": "w|docs|x.md|y.md|src|a.md|b.md|c.md|d.md|e.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s2_cmd_then_shift.txt",
+      "expected": {
+        "tree_selected": "{ws}/b.md|{ws}/d.md|{ws}/e.md",
+        "tree_cursor": "{ws}/e.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s3_cmd_deselects.txt",
+      "expected": {
+        "tree_selected": "{ws}/d.md|{ws}/e.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s4_shift_range.txt",
+      "expected": {
+        "tree_selected": "{ws}/a.md|{ws}/b.md|{ws}/c.md|{ws}/d.md",
+        "tree_cursor": "{ws}/a.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s5_arrow_moves_cursor.txt",
+      "expected": {
+        "tree_selected": "{ws}/a.md",
+        "tree_cursor": "{ws}/b.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s6_shift_arrow.txt",
+      "expected": {
+        "tree_selected": "{ws}/a.md|{ws}/c.md",
+        "tree_cursor": "{ws}/c.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s6b_delete_asks.txt",
+      "expected": {
+        "modal": "delete"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s7_select_all.txt",
+      "expected": {
+        "tree_cursor": "{ws}/e.md",
+        "modal": ""
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s8_home_then_type_ahead.txt",
+      "expected": {
+        "tree_cursor": "{ws}/src"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s9_space_opens_folder.txt",
+      "expected": {
+        "tree_rows": "w|docs|x.md|y.md|src|z.md|a.md|b.md|c.md|d.md|e.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s10_reorder_one.txt",
+      "expected": {
+        "tree_rows": "w|docs|x.md|y.md|src|z.md|b.md|c.md|a.md|d.md|e.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s11_reorder_two_to_top.txt",
+      "expected": {
+        "tree_rows": "w|d.md|e.md|docs|x.md|y.md|src|z.md|b.md|c.md|a.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s12_move_at_slot.txt",
+      "expected": {
+        "tree_rows": "w|d.md|e.md|docs|x.md|b.md|c.md|y.md|src|z.md|a.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s13_reorder_in_subfolder.txt",
+      "expected": {
+        "tree_rows": "w|d.md|e.md|docs|y.md|x.md|b.md|c.md|src|z.md|a.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s14_cycle_rejected.txt",
+      "expected": {
+        "tree_rows": "w|d.md|e.md|docs|y.md|x.md|b.md|c.md|src|z.md|a.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s15_folder_moves.txt",
+      "expected": {
+        "tree_rows": "w|d.md|e.md|docs|y.md|x.md|src|z.md|b.md|c.md|a.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s16_drop_into.txt",
+      "expected": {
+        "tree_rows": "w|d.md|docs|y.md|x.md|src|z.md|b.md|c.md|e.md|a.md"
+      }
+    },
+    {
+      "type": "file_exists",
+      "path": "{ws}/docs/b.md"
+    },
+    {
+      "type": "file_exists",
+      "path": "{ws}/docs/src/z.md"
+    },
+    {
+      "type": "file_exists",
+      "path": "{ws}/docs/e.md"
+    },
+    {
+      "type": "file_exists",
+      "path": "{ws}/a.md"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{ws}/b.md"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{ws}/src"
+    }
+  ],
+  "relaunch_checks": [
+    {
+      "type": "state_equals",
+      "file": "s17_after_relaunch.txt",
+      "expected": {
+        "tree_rows": "w|d.md|docs|y.md|x.md|src|z.md|b.md|c.md|e.md|a.md"
+      }
+    }
+  ]
+}

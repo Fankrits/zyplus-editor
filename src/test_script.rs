@@ -32,7 +32,8 @@
 //! focus <editor|query|replace|tree>  moves keyboard focus (find bar fields, sidebar tree)
 //! rich-action <name>        runs a rich overlay command (bold, slash-N, etc.)
 //! image-path <path>         applies an image path to the active rich editor
-//! click-row <path>          a single click on a sidebar row (select, then open or toggle)
+//! click-row <path> [shift|cmd]  a click on a sidebar row (select, then open or toggle); shift extends, cmd toggles
+//! drop-rows <folder>|<slot|into>|<path>|...  drops sidebar rows on a folder at a slot among its entries (a move or a reorder)
 //! menu-run <label>          runs an item of the open context menu (disabled items do nothing)
 //! replace-all               runs the find bar's Replace All (same call as its button)
 //! menu <x> <y> actions      opens the tab bar's ⋯ menu at x, y
@@ -42,6 +43,7 @@
 //! settings <section>        opens Settings on general|appearance|extensions|shortcuts|about, or `glass on|off|toggle`
 //! dialog delete <path>      opens the delete confirmation for a path
 //! dialog unsaved <path>     opens the unsaved-changes dialog for a tab
+//! dialog confirm            presses the open delete dialog's Delete button
 //! update check|download|action  the About update button's calls (action presses the shown button)
 //! fullscreen open           presses the first chart or Mermaid diagram's full-screen button (a real click)
 //! fullscreen wheel <x> <y> <lines> [ctrl]  zoom by wheel lines (ctrl: trackpad pixels with Ctrl held)
@@ -108,6 +110,7 @@ enum Cmd {
     /// Opens a context menu by name (`actions`, `tab <path>`, `row <path>`).
     Menu(String),
     ClickRow(String),
+    DropRows(String),
     MenuRun(String),
     Settings(String),
     Dialog(String),
@@ -197,6 +200,7 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
             "image-path" => Cmd::ImagePath(rest.trim().to_string()),
             "menu" => Cmd::Menu(rest.trim().to_string()),
             "click-row" => Cmd::ClickRow(rest.trim().to_string()),
+            "drop-rows" => Cmd::DropRows(rest.trim().to_string()),
             "menu-run" => Cmd::MenuRun(rest.trim().to_string()),
             "settings" => Cmd::Settings(rest.trim().to_string()),
             "dialog" => Cmd::Dialog(rest.trim().to_string()),
@@ -413,6 +417,10 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
                 }
             });
         }
+        Cmd::DropRows(spec) => {
+            let spec = spec.clone();
+            let _ = handle.update(cx, |root, _, cx| root.test_drop_rows(&spec, cx));
+        }
         Cmd::MenuRun(label) => {
             let label = label.clone();
             let _ = cx.update_window(handle.into(), |view, window, cx| {
@@ -427,7 +435,7 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
         }
         Cmd::Dialog(spec) => {
             let spec = spec.clone();
-            let _ = handle.update(cx, |root, _, cx| root.test_dialog(&spec, cx));
+            let _ = handle.update(cx, |root, window, cx| root.test_dialog(&spec, window, cx));
         }
         Cmd::Update(sub) => {
             let sub = sub.clone();
@@ -666,7 +674,28 @@ impl Zyplus {
 
     /// A single left click on a sidebar row: focus the tree, select the row, then
     /// open a file (when the tree opens that type) or toggle a folder.
-    fn test_click_row(&mut self, path: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    fn test_click_row(&mut self, spec: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        // `<path>` or `<path> shift|cmd` (paths may contain spaces, so look at the tail).
+        let (path, modifiers) = match spec.rsplit_once(' ') {
+            Some((path, "shift")) => (
+                path,
+                gpui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            Some((path, "cmd")) => (
+                path,
+                gpui::Modifiers {
+                    #[cfg(target_os = "macos")]
+                    platform: true,
+                    #[cfg(not(target_os = "macos"))]
+                    control: true,
+                    ..Default::default()
+                },
+            ),
+            _ => (spec, gpui::Modifiers::default()),
+        };
         let Some(row) = crate::tree::visible_rows(&self.tree, &self.open_folders)
             .into_iter()
             .find(|row| row.id == path)
@@ -676,13 +705,30 @@ impl Zyplus {
         };
         self.refocus_editor = false;
         window.focus(&self.tree_focus);
-        self.sel.select(path);
+        if !self.click_row(path, &modifiers) {
+            cx.notify();
+            return;
+        }
         if row.is_folder {
             self.toggle_folder(path, cx);
         } else if crate::nav::tree_opens(&row.name, |id| self.extension_enabled(id)) {
             self.open_document(path, Some(window), cx);
         }
         cx.notify();
+    }
+
+    /// `<folder>|<slot or into>|<path>|<path>...`: what dropping those rows on the
+    /// folder does, through the same call a real drop makes.
+    fn test_drop_rows(&mut self, spec: &str, cx: &mut Context<Self>) {
+        let mut parts = spec.split('|');
+        let (Some(folder), Some(slot)) = (parts.next(), parts.next()) else {
+            eprintln!("[script] drop-rows: expected <folder>|<slot|into>|<paths...>");
+            return;
+        };
+        let slot = slot.trim().parse::<usize>().ok();
+        let dragged: Vec<String> = parts.map(str::to_string).collect();
+        self.move_into(&dragged, folder, slot, cx);
+        self.open_folder(folder, cx);
     }
 
     /// Runs the open context menu's item with this label, like a click on it.
@@ -704,8 +750,13 @@ impl Zyplus {
     }
 
     /// Opens a confirmation dialog: `delete <path>` or `unsaved <path>`.
-    fn test_dialog(&mut self, spec: &str, cx: &mut Context<Self>) {
+    fn test_dialog(&mut self, spec: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let (kind, path) = spec.split_once(' ').unwrap_or((spec, ""));
+        if kind == "confirm" {
+            // The open delete dialog's Delete button.
+            self.confirm_delete(window, cx);
+            return;
+        }
         self.dialog_error = None;
         self.modal = match kind {
             "delete" => Some(Modal::Delete {
@@ -913,6 +964,13 @@ impl Zyplus {
                 Some(Modal::Settings { .. }) => "settings",
             }
         ));
+        out.push_str(&format!(
+            "modal_paths={}\n",
+            match &self.modal {
+                Some(Modal::Delete { paths, .. }) => paths.join("|"),
+                _ => String::new(),
+            }
+        ));
         out.push_str(&format!("menu_open={}\n", self.menu.is_some()));
         out.push_str(&format!("welcome={}\n", self.welcome));
         out.push_str(&format!("quitting={}\n", self.quitting));
@@ -971,6 +1029,14 @@ impl Zyplus {
             })
             .unwrap_or_default();
         out.push_str(&format!("menu={}\n", menu.join("|")));
+        out.push_str(&format!(
+            "tree_rows={}\n",
+            self.tree_rows()
+                .iter()
+                .map(|row| row.name.clone())
+                .collect::<Vec<_>>()
+                .join("|")
+        ));
         out.push_str(&format!("sidebar_collapsed={}\n", self.sidebar_collapsed));
         out.push_str(&format!("theme={}\n", self.theme_name));
         out.push_str(&format!("glass={}\n", self.glass));

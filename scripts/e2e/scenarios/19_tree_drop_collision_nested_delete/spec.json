@@ -1,0 +1,55 @@
+{
+  "description": "Drop with a name collision keeps the other rows moving; deleting a folder together with its child asks once and deletes cleanly",
+  "fixtures": [
+    {
+      "src": "collide_workspace",
+      "dst": "."
+    }
+  ],
+  "checks": [
+    {
+      "type": "state_equals",
+      "file": "s1_initial.txt",
+      "expected": {
+        "tree_rows": "w|docs|a.md|x.md|a.md|b.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s2_collision.txt",
+      "expected": {
+        "tree_rows": "w|docs|a.md|b.md|x.md|a.md"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s3_delete_dialog.txt",
+      "expected": {
+        "modal": "delete",
+        "modal_paths": "{ws}/docs"
+      }
+    },
+    {
+      "type": "state_equals",
+      "file": "s4_deleted.txt",
+      "expected": {
+        "modal": "",
+        "error": "",
+        "tree_rows": "w|a.md",
+        "tree_cursor": "{ws}/a.md"
+      }
+    },
+    {
+      "type": "file_exists",
+      "path": "{ws}/a.md"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{ws}/b.md"
+    },
+    {
+      "type": "file_not_exists",
+      "path": "{ws}/docs"
+    }
+  ]
+}

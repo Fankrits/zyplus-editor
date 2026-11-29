@@ -251,6 +251,13 @@ pub fn top_level(paths: &[String]) -> Vec<String> {
     out
 }
 
+/// Whether `src` may be dropped into folder `dest_dir` at all: not into itself or
+/// one of its own subfolders. Unlike [`can_move_into`] it allows a folder it is
+/// already in, where a drop only changes the order.
+pub fn can_drop_into(src: &str, dest_dir: &str) -> bool {
+    !is_under(dest_dir, src)
+}
+
 /// Whether moving `src` into folder `dest_dir` would change anything: not into
 /// itself or one of its own subfolders, and not into the folder it is in.
 pub fn can_move_into(src: &str, dest_dir: &str) -> bool {
@@ -275,6 +282,17 @@ mod tests {
             owned(&["/p/a", "/p/ab.md"])
         );
         assert!(top_level(&[]).is_empty());
+    }
+
+    #[test]
+    fn can_drop_into_only_rejects_cycles() {
+        assert!(
+            can_drop_into("/p/docs/a.md", "/p/docs"),
+            "reordering is fine"
+        );
+        assert!(can_drop_into("/p/a.md", "/p/docs"));
+        assert!(!can_drop_into("/p/docs", "/p/docs"));
+        assert!(!can_drop_into("/p/docs", "/p/docs/sub"));
     }
 
     #[test]

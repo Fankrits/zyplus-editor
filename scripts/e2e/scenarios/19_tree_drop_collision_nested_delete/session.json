@@ -1,0 +1,9 @@
+{
+  "roots": ["{ws}"],
+  "default_folder": "{ws}",
+  "tabs": [],
+  "active_file_path": null,
+  "open_folders": ["{ws}", "{ws}/docs"],
+  "theme": "dark",
+  "disabled_extensions": []
+}

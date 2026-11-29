@@ -1,0 +1,2 @@
+state {out}/s17_after_relaunch.txt
+quit

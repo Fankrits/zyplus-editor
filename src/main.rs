@@ -496,6 +496,8 @@ struct DragPath {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DropTarget {
     parent: String,
+    /// Slot among the folder's entries; `None` drops into a highlighted folder.
+    index: Option<usize>,
     cursor: tree_dnd::Cursor,
 }
 
@@ -577,6 +579,9 @@ struct Zyplus {
     dialog_error: Option<SharedString>,
     /// Sidebar selection, keyboard cursor and range anchor (react-arborist's model).
     sel: tree_select::TreeSelection,
+    /// Manual order of a folder's entries (folder path to names), set by dragging rows
+    /// to a slot inside the same folder. Entries not listed follow in the default order.
+    folder_order: std::collections::BTreeMap<String, Vec<String>>,
     /// Where the rows being dragged would land, while a drag is over the tree.
     drop_target: Option<DropTarget>,
     /// The rows of the drag in progress, dimmed in the tree.
@@ -933,6 +938,7 @@ impl Zyplus {
             modal: None,
             dialog_error: None,
             sel: tree_select::TreeSelection::default(),
+            folder_order: std::collections::BTreeMap::new(),
             drop_target: None,
             drag_ids: BTreeSet::new(),
             type_ahead: (String::new(), Instant::now()),
@@ -992,6 +998,8 @@ impl Zyplus {
                 }
             }
             this.open_folders = open;
+            this.folder_order = stored.folder_order.clone();
+            this.apply_folder_order();
 
             let wanted_active = stored.active_file_path.clone();
             for tab in stored.tabs {
@@ -1189,6 +1197,7 @@ impl Zyplus {
             theme: self.theme_name.clone(),
             glass: self.glass,
             disabled_extensions: self.disabled_extensions.iter().cloned().collect(),
+            folder_order: self.folder_order.clone(),
         };
         let _ = session::save(&stored);
     }
@@ -1469,6 +1478,23 @@ impl Zyplus {
     /// Rewrites the tabs, the active path, the sidebar selection and cursor,
     /// and the open folders after `old` changed its name or moved somewhere else.
     fn remap_paths(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        // The manual order follows a renamed folder, a renamed entry, and forgets an
+        // entry that moved to another folder (the move places it in its new one).
+        self.folder_order = std::mem::take(&mut self.folder_order)
+            .into_iter()
+            .map(|(dir, names)| (remapped_path(&dir, old, new), names))
+            .collect();
+        let (old_dir, new_dir) = (paths::dirname_of(old), paths::dirname_of(new));
+        let (old_name, new_name) = (paths::basename_of(old), paths::basename_of(new));
+        if let Some(names) = self.folder_order.get_mut(&old_dir) {
+            if old_dir == new_dir {
+                for name in names.iter_mut().filter(|name| **name == old_name) {
+                    *name = new_name.clone();
+                }
+            } else {
+                names.retain(|name| *name != old_name);
+            }
+        }
         let disabled = self.disabled_extensions.clone();
         for tab in &mut self.tabs {
             if paths::is_under(&tab.path, old) {
@@ -1505,22 +1531,46 @@ impl Zyplus {
             .collect();
     }
 
-    /// Moves dragged rows into `dest_dir`.
-    /// One failed item does not stop the rest; the first failure is reported once.
-    fn move_into(&mut self, paths_to_move: &[String], dest_dir: &str, cx: &mut Context<Self>) {
+    /// Drops rows on `dest_dir` (react-arborist's `onMove`). Rows not yet in that
+    /// folder move into it; with a slot, all of them are then placed there among
+    /// the folder's entries, which is also how rows are reordered inside one folder.
+    /// `slot` counts the folder's entries as shown before the drop. One failed
+    /// item does not stop the rest; the first failure is reported once.
+    fn move_into(
+        &mut self,
+        paths_to_move: &[String],
+        dest_dir: &str,
+        slot: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        // The dragged rows, in the order they are on screen.
+        let ids = self.tree_row_ids();
+        let mut dragged: Vec<String> = paths::top_level(paths_to_move)
+            .into_iter()
+            .filter(|src| !self.roots.iter().any(|root| root == src))
+            .filter(|src| paths::can_drop_into(src, dest_dir))
+            .collect();
+        dragged.sort_by_key(|src| ids.iter().position(|id| id == src).unwrap_or(usize::MAX));
+
+        let before = self.child_names(dest_dir);
         let mut moved = false;
         let mut failure: Option<String> = None;
+        // Entries that are in `dest_dir` once the loop is done.
+        let mut landed: Vec<String> = Vec::new();
         // A folder and a file inside it can both be selected: the file travels
-        // with the folder, so moving it on its own would fail (it is gone).
-        for src in &paths::top_level(paths_to_move) {
-            if self.roots.iter().any(|root| root == src) || !paths::can_move_into(src, dest_dir) {
+        // with the folder, so `top_level` leaves it out.
+        for src in &dragged {
+            let name = paths::basename_of(src);
+            let new_path = paths::display_join(dest_dir, &name);
+            if new_path == *src {
+                landed.push(name);
                 continue;
             }
-            let new_path = paths::display_join(dest_dir, &paths::basename_of(src));
             match tree::rename_path(src, &new_path) {
                 Ok(()) => {
                     self.remap_paths(src, &new_path, cx);
                     moved = true;
+                    landed.push(name);
                 }
                 Err(err) => {
                     failure.get_or_insert(err);
@@ -1529,11 +1579,28 @@ impl Zyplus {
         }
         if moved {
             self.refresh_tree(cx);
+        }
+        let mut reordered = false;
+        if let (Some(slot), false) = (slot, landed.is_empty()) {
+            let current = self.child_names(dest_dir);
+            let mut order = tree_dnd::reordered(&before, &landed, slot);
+            // Anything the drop did not mention (a new file) stays where it sorts.
+            order.retain(|name| current.contains(name));
+            for name in &current {
+                if !order.contains(name) {
+                    order.push(name.clone());
+                }
+            }
+            reordered = order != current;
+            self.folder_order.insert(dest_dir.to_string(), order);
+            self.apply_folder_order();
+        }
+        if moved || reordered {
             self.persist();
         }
         match failure {
             Some(err) => self.error = Some(err.into()),
-            None if moved => self.error = None,
+            None if moved || reordered => self.error = None,
             None => {}
         }
         cx.notify();
@@ -2025,12 +2092,24 @@ impl Zyplus {
         let computed = tree_dnd::compute_drop(&shapes, hovered, y, TREE_ROW_H, x, TREE_INDENT);
 
         let dragged = &event.drag(cx).paths;
+        // A highlighted folder only counts when something would move into it; a
+        // line between rows also counts for rows already in that folder (a reorder).
+        let into = matches!(computed.cursor, tree_dnd::Cursor::Highlight(_));
         self.drop_target = computed
             .parent
             .map(|row| rows[row].id.clone())
-            .filter(|parent| dragged.iter().any(|src| paths::can_move_into(src, parent)))
+            .filter(|parent| {
+                dragged.iter().any(|src| {
+                    if into {
+                        paths::can_move_into(src, parent)
+                    } else {
+                        paths::can_drop_into(src, parent)
+                    }
+                })
+            })
             .map(|parent| DropTarget {
                 parent,
+                index: computed.index,
                 cursor: computed.cursor,
             });
         if self.drop_target != before {
@@ -2046,7 +2125,7 @@ impl Zyplus {
             cx.notify();
             return;
         };
-        self.move_into(&dragged.paths, &target.parent, cx);
+        self.move_into(&dragged.paths, &target.parent, target.index, cx);
         self.open_folder(&target.parent, cx);
     }
 
@@ -2237,6 +2316,21 @@ impl Zyplus {
         self.new_folder_in(&dir, cx);
     }
 
+    /// Applies the manual folder order to the loaded tree.
+    fn apply_folder_order(&mut self) {
+        if !self.folder_order.is_empty() {
+            tree::apply_order(&mut self.tree, &self.folder_order);
+        }
+    }
+
+    /// The entries of a loaded folder as the sidebar shows them.
+    fn child_names(&self, dir: &str) -> Vec<String> {
+        tree::find_tree_node(&self.tree, dir)
+            .and_then(|node| node.children.as_ref())
+            .map(|children| children.iter().map(|node| node.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
     fn refresh_tree(&mut self, cx: &mut Context<Self>) {
         if self.roots.is_empty() {
             return;
@@ -2257,6 +2351,7 @@ impl Zyplus {
             }
         }
         self.tree = next;
+        self.apply_folder_order();
         cx.notify();
     }
 
@@ -2273,6 +2368,7 @@ impl Zyplus {
             match tree::read_children(id) {
                 Ok(children) => {
                     tree::set_children(&mut self.tree, id, children);
+                    self.apply_folder_order();
                 }
                 Err(err) => {
                     self.error = Some(err.into());
@@ -2314,6 +2410,7 @@ impl Zyplus {
             {
                 if let Ok(children) = tree::read_children(&id) {
                     tree::set_children(&mut self.tree, &id, children);
+                    self.apply_folder_order();
                 }
             }
             self.open_folders.insert(id);
