@@ -1,0 +1,10 @@
+{
+  "name": "Zyplus",
+  "tags": ["a", "b", "c"],
+  "items": [
+    {"id": 3, "label": "three", "ok": true},
+    {"id": 1, "label": "one", "ok": false},
+    {"id": 2, "label": "two", "ok": true}
+  ],
+  "big": 12345678901234567890
+}

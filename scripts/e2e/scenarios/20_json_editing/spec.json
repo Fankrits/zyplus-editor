@@ -1,0 +1,195 @@
+{
+  "description": "JSON editor: undo/redo, copy/paste, insert, convert, move, sort, extract, transform, replace, table sort",
+  "fixtures": [
+    {
+      "src": "json_editing.json",
+      "dst": "json_editing.json"
+    }
+  ],
+  "checks": [
+    {
+      "type": "state_equals",
+      "file": "s00_open.txt",
+      "expected": {
+        "json_mode": "tree",
+        "json_valid": "true",
+        "json_can_undo": "false"
+      }
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s01_toggle_bool.json",
+      "substr": "\"label\": \"three\",\n      \"ok\": false"
+    },
+    {
+      "type": "state_equals",
+      "file": "s01_toggle_bool.txt",
+      "expected": {
+        "json_can_undo": "true"
+      }
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s02_undo_toggle.json",
+      "substr": "\"label\": \"three\",\n      \"ok\": true"
+    },
+    {
+      "type": "state_equals",
+      "file": "s02_undo_toggle.txt",
+      "expected": {
+        "json_can_redo": "true"
+      }
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s03_delete_item.json",
+      "substr": "\"tags\": [\n    \"b\",\n    \"c\"\n  ]"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/s03_delete_item.json",
+      "substr": "\"a\""
+    },
+    {
+      "type": "state_equals",
+      "file": "s03_delete_item.txt",
+      "expected": {
+        "json_selection": ""
+      }
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s04_undo_delete.json",
+      "substr": "\"tags\": [\n    \"a\",\n    \"b\",\n    \"c\"\n  ]"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s05_redo_delete.json",
+      "substr": "\"tags\": [\n    \"b\",\n    \"c\"\n  ]"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/s05_redo_delete.json",
+      "substr": "\"a\""
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s06_paste_into_list.json",
+      "substr": "\"c\",\n    \"Zyplus\"\n  ]"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s07_undo_paste.json",
+      "substr": "\"b\",\n    \"c\"\n  ]"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/s07_undo_paste.json",
+      "substr": "\"Zyplus\"\n  ]"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s08_insert_object.json",
+      "substr": "{}\n  ]"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/s09_undo_insert.json",
+      "substr": "{}"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s10_move_name_last.json",
+      "substr": "\"big\": 12345678901234567890,\n  \"name\": \"Zyplus\"\n}"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s11_sort_items.json",
+      "substr": "{\n      \"id\": 1,\n      \"label\": \"one\",\n      \"ok\": false\n    },\n    {\n      \"id\": 2,"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s12_convert_list_to_object.json",
+      "substr": "\"tags\": {\n    \"0\": \"b\",\n    \"1\": \"c\"\n  }"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s13_duplicate.json",
+      "substr": "\"label\": \"three\",\n      \"ok\": true\n    },\n    {\n      \"id\": 3,"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s14_extract.json",
+      "substr": "[\n  {\n    \"id\": 1,"
+    },
+    {
+      "type": "state_equals",
+      "file": "s14_extract.txt",
+      "expected": {
+        "json_valid": "true"
+      }
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s15_undo_extract.json",
+      "substr": "\"name\": \"Zyplus\""
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s16_transform.json",
+      "substr": "\"items\": [\n    {\n      \"id\": 3\n    },\n    {\n      \"id\": 2\n    }\n  ]"
+    },
+    {
+      "type": "state_equals",
+      "file": "s17_search.txt",
+      "expected": {
+        "json_hits": "1"
+      }
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s18_replace_all.json",
+      "substr": "\"name\": \"Zyx\""
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/s18_replace_all.json",
+      "substr": "\"Zyplus\""
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s19_undo_replace_and_transform.json",
+      "substr": "\"name\": \"Zyplus\""
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s20_sort_keys.json",
+      "substr": "{\n  \"big\": 12345678901234567890,\n  \"items\""
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s22_table_sort.json",
+      "substr": "[\n  {\n    \"id\": 1,"
+    },
+    {
+      "type": "state_equals",
+      "file": "s22_table_sort.txt",
+      "expected": {
+        "json_mode": "table",
+        "json_table_sort": "id:asc"
+      }
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/s23_table_sort_desc.json",
+      "substr": "[\n  {\n    \"id\": 3,"
+    },
+    {
+      "type": "state_equals",
+      "file": "s23_table_sort_desc.txt",
+      "expected": {
+        "json_table_sort": "id:desc"
+      }
+    }
+  ]
+}

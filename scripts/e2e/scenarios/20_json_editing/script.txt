@@ -1,0 +1,109 @@
+json focus
+json expand-all
+wait 150
+dump {out}/s00_open.json
+state {out}/s00_open.txt
+json toggle 2/0/2
+wait 150
+dump {out}/s01_toggle_bool.json
+state {out}/s01_toggle_bool.txt
+json undo
+wait 150
+dump {out}/s02_undo_toggle.json
+state {out}/s02_undo_toggle.txt
+json select 1/0
+json delete
+wait 150
+dump {out}/s03_delete_item.json
+state {out}/s03_delete_item.txt
+json undo
+wait 150
+dump {out}/s04_undo_delete.json
+state {out}/s04_undo_delete.txt
+json redo
+wait 150
+dump {out}/s05_redo_delete.json
+state {out}/s05_redo_delete.txt
+json select 0
+json copy
+json select 1
+json paste
+wait 150
+dump {out}/s06_paste_into_list.json
+state {out}/s06_paste_into_list.txt
+json undo
+wait 150
+dump {out}/s07_undo_paste.json
+state {out}/s07_undo_paste.txt
+json select 2
+json insert object
+wait 150
+dump {out}/s08_insert_object.json
+state {out}/s08_insert_object.txt
+json undo
+wait 150
+dump {out}/s09_undo_insert.json
+state {out}/s09_undo_insert.txt
+json drop 0 3 after
+wait 150
+dump {out}/s10_move_name_last.json
+state {out}/s10_move_name_last.txt
+json sort 1 id asc
+wait 150
+dump {out}/s11_sort_items.json
+state {out}/s11_sort_items.txt
+json select 0
+json convert object
+wait 150
+dump {out}/s12_convert_list_to_object.json
+state {out}/s12_convert_list_to_object.txt
+json select 1/2
+json duplicate
+wait 150
+dump {out}/s13_duplicate.json
+state {out}/s13_duplicate.txt
+json undo
+json select 1
+json extract
+wait 150
+dump {out}/s14_extract.json
+state {out}/s14_extract.txt
+json undo
+wait 150
+dump {out}/s15_undo_extract.json
+state {out}/s15_undo_extract.txt
+json transform 1 jsonquery filter(.ok == true) | sort(.id, "desc") | pick(.id)
+json transform-apply
+wait 150
+dump {out}/s16_transform.json
+state {out}/s16_transform.txt
+json search zyplus
+wait 150
+dump {out}/s17_search.json
+state {out}/s17_search.txt
+json replace-all Zyx
+wait 150
+dump {out}/s18_replace_all.json
+state {out}/s18_replace_all.txt
+json undo
+json undo
+wait 150
+dump {out}/s19_undo_replace_and_transform.json
+state {out}/s19_undo_replace_and_transform.txt
+json sort-all-keys
+wait 150
+dump {out}/s20_sort_keys.json
+state {out}/s20_sort_keys.txt
+json undo
+json select 1
+json extract
+key cmd-e
+json sort-column 0
+wait 150
+dump {out}/s22_table_sort.json
+state {out}/s22_table_sort.txt
+json sort-column 0
+wait 150
+dump {out}/s23_table_sort_desc.json
+state {out}/s23_table_sort_desc.txt
+quit

@@ -1,0 +1,18 @@
+{
+  "roots": [
+    "{ws}"
+  ],
+  "default_folder": "{ws}",
+  "tabs": [
+    {
+      "file_path": "{ws}/json_editing.json",
+      "mode": "tree"
+    }
+  ],
+  "active_file_path": "{ws}/json_editing.json",
+  "open_folders": [
+    "{ws}"
+  ],
+  "theme": "dark",
+  "disabled_extensions": []
+}
