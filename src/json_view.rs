@@ -1,6 +1,7 @@
 //! JSON editor for the GPUI port: one parsed document shown as Text, Tree or Table.
 //!
-//! Follows the web extension (`src/extensions/bundles/json.ts`). The file's own
+//! Follows the web extension (`src/extensions/bundles/json.ts`, built on
+//! vanilla-jsoneditor). The file's own
 //! indentation, line endings and final newline are kept when the view writes
 //! back. Numbers are stored as the exact text from the file, so
 //! `12345678901234567890` and `1.0` survive every edit.
@@ -19,13 +20,20 @@ use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, uniform_list, AnyElement, AnyWindowHandle, App, ClickEvent, Context, CursorStyle, Div,
-    ElementId, Entity, FocusHandle, Focusable, Rgba, SharedString, Stateful,
-    UniformListScrollHandle, Window,
+    anchored, deferred, div, px, rgb, uniform_list, AnyElement, AnyWindowHandle, App, ClickEvent,
+    ClipboardItem, Context, CursorStyle, Div, DragMoveEvent, ElementId, Entity, FocusHandle,
+    Focusable, FontWeight, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, Pixels, Point,
+    Rgba, ScrollStrategy, SharedString, Stateful, UniformListScrollHandle, Window,
 };
 
 use crate::app_icon;
-use crate::editor::{mono_font, Editor};
+use crate::editor::{self, mono_font, Editor};
+use crate::json_ops::{
+    colour_of, is_url, item_fields, offset_of, set_cell, table_columns, timestamp_label,
+    top_level_paths, ClipEntry, Column, ConvertTo, SortSpec,
+};
+use crate::json_query::{self, wizard_fields, wizard_query, FilterOp, Language, Wizard};
+use crate::platform::Os;
 use crate::theme::Theme;
 
 // ---------------------------------------------------------------------------
@@ -82,14 +90,14 @@ fn missing() -> String {
     "No value at that path".to_string()
 }
 
-fn child_path(parent: &[usize], index: usize) -> JsonPath {
+pub(crate) fn child_path(parent: &[usize], index: usize) -> JsonPath {
     let mut path = parent.to_vec();
     path.push(index);
     path
 }
 
 /// `base`, or `base 2`, `base 3`, ... whichever is first unused among `entries`.
-fn unique_key(entries: &[(String, Value)], base: &str) -> String {
+pub(crate) fn unique_key(entries: &[(String, Value)], base: &str) -> String {
     if !entries.iter().any(|(k, _)| k == base) {
         return base.to_string();
     }
@@ -110,7 +118,7 @@ fn rank(value: &Value) -> u8 {
     }
 }
 
-fn compare_values(a: &Value, b: &Value) -> Ordering {
+pub(crate) fn compare_values(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (x.parse::<f64>(), y.parse::<f64>()) {
             (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
@@ -971,38 +979,19 @@ pub fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-/// Top-level array of objects -> (column names, every item is an object).
-fn table_columns(doc: &Value) -> Result<Vec<String>, String> {
-    let Value::Array(items) = doc else {
-        return Err(
-            "The table view shows a list of objects. This file's top level is not a list."
-                .to_string(),
-        );
-    };
-    let mut columns: Vec<String> = Vec::new();
-    for item in items {
-        let Value::Object(entries) = item else {
-            return Err("The table view needs every item in the list to be an object.".to_string());
-        };
-        for (key, _) in entries {
-            if !columns.iter().any(|c| c == key) {
-                columns.push(key.clone());
-            }
-        }
-    }
-    Ok(columns)
-}
-
 // ---------------------------------------------------------------------------
 // View
 // ---------------------------------------------------------------------------
 
 const ROW_H: f32 = 26.0;
 const INDENT_W: f32 = 16.0;
-const COL_W: f32 = 180.0;
+const MIN_COL_W: f32 = 96.0;
+const MAX_COL_W: f32 = 360.0;
 const INDEX_W: f32 = 56.0;
 const ACTIONS_W: f32 = 84.0;
 const MAX_PREVIEW: usize = 240;
+const MENU_W: f32 = 210.0;
+const MENU_ROW_H: f32 = 26.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -1036,8 +1025,8 @@ enum EditTarget {
     Key(JsonPath),
     /// Replace the value at this path.
     Value(JsonPath),
-    /// Set `key` on the object at table row `row`.
-    Cell { row: usize, key: String },
+    /// Set `column` on the row at index `row`.
+    Cell { row: usize, column: Column },
 }
 
 struct Edit {
@@ -1056,6 +1045,14 @@ struct TreeRow {
     preview: String,
     open: bool,
     matched: bool,
+    /// `true` for a `true` value; only meaningful for booleans.
+    flag: bool,
+    /// Swatch for strings that are colours.
+    colour: Option<(u8, u8, u8)>,
+    /// Date for numbers that look like Unix timestamps.
+    stamp: Option<String>,
+    /// Link target for strings that are web addresses.
+    url: Option<String>,
 }
 
 impl TreeRow {
@@ -1063,6 +1060,157 @@ impl TreeRow {
         matches!(self.kind, Kind::Array | Kind::Object)
     }
 }
+
+/// Rows being dragged inside the tree or the table.
+#[derive(Clone, Debug)]
+struct DragNodes {
+    paths: Vec<JsonPath>,
+    label: String,
+}
+
+struct DragGhost {
+    label: SharedString,
+    theme: Theme,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .rounded(px(5.0))
+            .bg(self.theme.surface)
+            .border_1()
+            .border_color(self.theme.accent)
+            .text_size(px(12.0))
+            .text_color(self.theme.fg)
+            .child(self.label.clone())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropSlot {
+    Before,
+    Into,
+    After,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DropTarget {
+    path: JsonPath,
+    slot: DropSlot,
+}
+
+/// Where a drop at `fraction` (0 top, 1 bottom) of a row lands. A container
+/// takes drops in its middle half; anything else splits at the middle.
+fn drop_slot(fraction: f32, container: bool) -> DropSlot {
+    if container {
+        if fraction < 0.25 {
+            DropSlot::Before
+        } else if fraction > 0.75 {
+            DropSlot::After
+        } else {
+            DropSlot::Into
+        }
+    } else if fraction < 0.5 {
+        DropSlot::Before
+    } else {
+        DropSlot::After
+    }
+}
+
+/// Destination (container path, index among its children) for a drop on `target`.
+/// None when the slot has no valid destination (before or after the root).
+fn drop_destination(
+    target: &[usize],
+    slot: DropSlot,
+    child_count: usize,
+) -> Option<(JsonPath, usize)> {
+    match slot {
+        DropSlot::Into => Some((target.to_vec(), child_count)),
+        DropSlot::Before | DropSlot::After => {
+            let (last, parent) = target.split_last()?;
+            let index = if slot == DropSlot::Before {
+                *last
+            } else {
+                last + 1
+            };
+            Some((parent.to_vec(), index))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuCmd {
+    EditKey,
+    EditValue,
+    Duplicate,
+    Cut,
+    Copy,
+    Paste,
+    InsertValue,
+    InsertObject,
+    InsertArray,
+    InsertRowAbove,
+    InsertRowBelow,
+    ToObject,
+    ToArray,
+    ToValue,
+    Sort,
+    Transform,
+    Extract,
+    Remove,
+}
+
+#[derive(Clone, Debug)]
+struct MenuEntry {
+    /// None draws a separator.
+    cmd: Option<MenuCmd>,
+    label: &'static str,
+    danger: bool,
+}
+
+impl MenuEntry {
+    fn item(cmd: MenuCmd, label: &'static str) -> MenuEntry {
+        MenuEntry {
+            cmd: Some(cmd),
+            label,
+            danger: false,
+        }
+    }
+
+    fn separator() -> MenuEntry {
+        MenuEntry {
+            cmd: None,
+            label: "",
+            danger: false,
+        }
+    }
+}
+
+struct ContextMenu {
+    position: Point<Pixels>,
+    entries: Vec<MenuEntry>,
+}
+
+/// The "Sort" dialog: which property to sort a list by, and which way.
+struct SortDialog {
+    path: JsonPath,
+    is_list: bool,
+    fields: Vec<String>,
+    property: String,
+    descending: bool,
+}
+
+enum Dialog {
+    Sort(SortDialog),
+    Transform(Box<TransformDialog>),
+}
+
+/// Key context of the JSON view, for its bindings.
+pub const KEY_CONTEXT: &str = "JsonView";
 
 pub struct JsonView {
     theme_name: String,
@@ -1077,23 +1225,73 @@ pub struct JsonView {
     notice: Option<(String, bool)>,
     text_editor: Entity<Editor>,
     search_editor: Entity<Editor>,
+    replace_editor: Entity<Editor>,
+    show_replace: bool,
     query: String,
     search_dirty: bool,
     search_hits: usize,
+    /// Which hit Next / Previous is on.
+    search_active: usize,
     expanded: HashSet<JsonPath>,
     edit: Option<Edit>,
     tree_rows: Vec<TreeRow>,
-    table_cols: Vec<String>,
+    table_cols: Vec<Column>,
+    table_widths: Vec<f32>,
+    /// Row indices (into the list) the table shows.
     table_rows: Vec<usize>,
+    /// The column the list was last sorted by, and whether descending.
+    table_sort: Option<(Vec<String>, bool)>,
     tree_scroll: UniformListScrollHandle,
     table_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     /// The window the current edit started in, so focus can return to the
     /// view once a deferred commit or cancel has dropped the input.
     edit_window: Option<AnyWindowHandle>,
+    /// Selected nodes (tree paths, or `[row]` in the table).
+    selection: Vec<JsonPath>,
+    /// The node keys act on, and the end a shift-range grows from.
+    cursor: Option<JsonPath>,
+    anchor: Option<JsonPath>,
+    menu: Option<ContextMenu>,
+    dialog: Option<Dialog>,
+    /// What this view last put on the system clipboard, with the entries
+    /// behind it, so pasting it back keeps keys and structure.
+    clip: Option<(String, Vec<ClipEntry>)>,
+    drop_target: Option<DropTarget>,
     /// Called with the full text after every edit, with the file's line endings.
     /// Do not read the view from inside this callback; the view is busy then.
     pub on_change: Option<Box<dyn Fn(&str, &mut App)>>,
+}
+
+fn is_secondary(modifiers: &Modifiers) -> bool {
+    if Os::current() == Os::Mac {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
+/// The text a copy puts on the clipboard: one item as itself, several as an
+/// object (when they all have keys) or a list.
+fn clip_text(entries: &[ClipEntry], indent: &str) -> String {
+    match entries {
+        [(_, value)] => value.to_pretty(indent),
+        _ if entries.iter().all(|(key, _)| key.is_some()) => Value::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone().unwrap_or_default(), v.clone()))
+                .collect(),
+        )
+        .to_pretty(indent),
+        _ => Value::Array(entries.iter().map(|(_, v)| v.clone()).collect()).to_pretty(indent),
+    }
+}
+
+/// A pasted text as a value: JSON when it parses, else the text itself as a string.
+fn parse_clip(text: &str) -> Value {
+    parse(text)
+        .or_else(|_| parse_lenient(text))
+        .unwrap_or_else(|_| Value::String(text.trim_end().to_string()))
 }
 
 impl JsonView {
@@ -1111,6 +1309,7 @@ impl JsonView {
         let text_editor = cx.new(|cx| {
             let mut editor = Editor::new(false, cx);
             editor.theme_name = theme_name.clone();
+            editor.set_language(Some("json"));
             editor
         });
         let w = weak.clone();
@@ -1129,6 +1328,7 @@ impl JsonView {
                 .with_padding(6.0, 2.0)
         });
         let w = weak.clone();
+        let w_submit = weak.clone();
         search_editor.update(cx, |editor, _| {
             editor.theme_name = theme_name.clone();
             editor.on_change = Some(Box::new(move |t, cx| {
@@ -1136,9 +1336,25 @@ impl JsonView {
                 let _ = w.update(cx, |this, cx| {
                     this.query = t;
                     this.search_dirty = true;
+                    this.search_active = 0;
                     cx.notify();
                 });
             }));
+            editor.on_submit = Some(Box::new(move |cx: &mut App| {
+                let w = w_submit.clone();
+                cx.defer(move |cx| {
+                    let _ = w.update(cx, |this, cx| this.step_hit(true, cx));
+                });
+            }));
+        });
+
+        let replace_editor = cx.new(|cx| {
+            Editor::new(true, cx)
+                .with_placeholder("Replace with")
+                .with_padding(6.0, 2.0)
+        });
+        replace_editor.update(cx, |editor, _| {
+            editor.theme_name = theme_name.clone();
         });
 
         let mode = if doc.is_some() {
@@ -1160,18 +1376,30 @@ impl JsonView {
             notice: None,
             text_editor,
             search_editor,
+            replace_editor,
+            show_replace: false,
             query: String::new(),
             search_dirty: false,
             search_hits: 0,
+            search_active: 0,
             expanded,
             edit: None,
             tree_rows: Vec::new(),
             table_cols: Vec::new(),
+            table_widths: Vec::new(),
             table_rows: Vec::new(),
+            table_sort: None,
             tree_scroll: UniformListScrollHandle::new(),
             table_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             edit_window: None,
+            selection: Vec::new(),
+            cursor: None,
+            anchor: None,
+            menu: None,
+            dialog: None,
+            clip: None,
+            drop_target: None,
             on_change: None,
         }
     }
@@ -1202,7 +1430,13 @@ impl JsonView {
         }
         self.mode = next;
         self.edit = None;
+        self.menu = None;
+        self.dialog = None;
+        self.selection.clear();
+        self.cursor = None;
+        self.anchor = None;
         self.search_dirty = true;
+        self.search_active = 0;
         cx.notify();
     }
 
@@ -1216,9 +1450,17 @@ impl JsonView {
             .update(cx, |editor, cx| editor.set_theme(&theme, cx));
         self.search_editor
             .update(cx, |editor, cx| editor.set_theme(&theme, cx));
+        self.replace_editor
+            .update(cx, |editor, cx| editor.set_theme(&theme, cx));
         if let Some(edit) = self.edit.as_ref() {
             let input = edit.input.clone();
             input.update(cx, |editor, cx| editor.set_theme(&theme, cx));
+        }
+        if let Some(Dialog::Transform(dialog)) = self.dialog.as_ref() {
+            for input in [&dialog.query, &dialog.filter_value] {
+                let input = input.clone();
+                input.update(cx, |editor, cx| editor.set_theme(&theme, cx));
+            }
         }
         cx.notify();
     }
@@ -1242,6 +1484,8 @@ impl JsonView {
         self.edit = None;
         self.expanded.clear();
         self.expanded.insert(Vec::new());
+        self.selection.clear();
+        self.cursor = None;
         self.search_dirty = true;
         self.set_editor_text(cx);
         cx.notify();
@@ -1265,6 +1509,7 @@ impl JsonView {
         self.reparse(text);
         self.notice = None;
         self.search_dirty = true;
+        self.table_sort = None;
         self.emit(cx);
     }
 
@@ -1286,15 +1531,43 @@ impl JsonView {
         self.notice = Some((message.into(), is_error));
     }
 
+    /// Puts `text` into the Text editor as one undo step and tells the parent.
+    fn push_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.text = text;
+        self.error = None;
+        let shown = self.text.clone();
+        self.text_editor
+            .update(cx, |editor, cx| editor.set_text_undoable(&shown, cx));
+        self.search_dirty = true;
+        self.emit(cx);
+    }
+
     /// Regenerates the text from the document and tells the parent.
     fn sync_text(&mut self, cx: &mut Context<Self>) {
         if let Some(doc) = self.doc.as_ref() {
-            self.text = self.style.render(doc);
+            let text = self.style.render(doc);
+            self.push_text(text, cx);
         }
-        self.error = None;
-        self.set_editor_text(cx);
-        self.search_dirty = true;
-        self.emit(cx);
+    }
+
+    /// Runs `f` on the Text editor without its change callback (the view is
+    /// already being updated, so the callback could not re-enter it), then
+    /// re-reads the text it left.
+    fn edit_text_quietly(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Editor, &mut Context<Editor>) -> bool,
+    ) -> bool {
+        let callback = self.text_editor.update(cx, |e, _| e.on_change.take());
+        let changed = self.text_editor.update(cx, |e, cx| f(e, cx));
+        let text = self.text_editor.update(cx, |e, _| {
+            e.on_change = callback;
+            e.text().to_string()
+        });
+        if changed {
+            self.on_text_input(text, cx);
+        }
+        changed
     }
 
     /// Applies a change to the document and re-renders the text. Returns None
@@ -1311,6 +1584,14 @@ impl JsonView {
         match result {
             Ok(value) => {
                 self.notice = None;
+                self.selection.clear();
+                self.table_sort = None;
+                if let (Some(cursor), Some(doc)) = (self.cursor.as_ref(), self.doc.as_ref()) {
+                    if doc.get(cursor).is_none() {
+                        self.cursor = None;
+                        self.anchor = None;
+                    }
+                }
                 self.sync_text(cx);
                 Some(value)
             }
@@ -1344,7 +1625,22 @@ impl JsonView {
         cx.notify();
     }
 
-    fn sort_keys_action(&mut self, cx: &mut Context<Self>) {
+    fn compact_doc(&mut self, cx: &mut Context<Self>) {
+        match self.doc.as_ref() {
+            Some(doc) => {
+                let mut text = doc.to_compact();
+                if self.style.final_newline {
+                    text.push('\n');
+                }
+                self.push_text(text, cx);
+                self.notify_user("Compacted", false);
+            }
+            None => self.notify_user("Fix the JSON syntax first, or use Repair", true),
+        }
+        cx.notify();
+    }
+
+    fn sort_all_keys(&mut self, cx: &mut Context<Self>) {
         if self
             .mutate(cx, |doc| {
                 doc.sort_keys(true);
@@ -1357,7 +1653,7 @@ impl JsonView {
         }
     }
 
-    fn sort_arrays_action(&mut self, cx: &mut Context<Self>) {
+    fn sort_all_lists(&mut self, cx: &mut Context<Self>) {
         if self
             .mutate(cx, |doc| {
                 doc.sort_arrays(true);
@@ -1369,6 +1665,29 @@ impl JsonView {
             cx.notify();
         }
     }
+
+    // ---- undo and redo ----------------------------------------------------
+
+    /// Steps back through every change made in any view.
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        self.edit = None;
+        let done = self.edit_text_quietly(cx, |editor, cx| editor.undo_step(cx));
+        if !done {
+            self.notify_user("Nothing to undo", false);
+            cx.notify();
+        }
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        self.edit = None;
+        let done = self.edit_text_quietly(cx, |editor, cx| editor.redo_step(cx));
+        if !done {
+            self.notify_user("Nothing to redo", false);
+            cx.notify();
+        }
+    }
+
+    // ---- tree state -------------------------------------------------------
 
     fn toggle(&mut self, path: JsonPath, cx: &mut Context<Self>) {
         if !self.expanded.remove(&path) {
@@ -1390,6 +1709,299 @@ impl JsonView {
         cx.notify();
     }
 
+    /// Opens every container above `path`, so its row is shown.
+    fn expand_to(&mut self, path: &[usize]) {
+        for len in 0..path.len() {
+            self.expanded.insert(path[..len].to_vec());
+        }
+    }
+
+    // ---- selection --------------------------------------------------------
+
+    /// Paths of the rows shown, top to bottom.
+    fn visible_paths(&self) -> Vec<JsonPath> {
+        match self.mode {
+            Mode::Tree => self.tree_rows.iter().map(|r| r.path.clone()).collect(),
+            Mode::Table => self.table_rows.iter().map(|&r| vec![r]).collect(),
+            Mode::Text => Vec::new(),
+        }
+    }
+
+    fn row_index_of(&self, path: &[usize]) -> Option<usize> {
+        match self.mode {
+            Mode::Tree => self.tree_rows.iter().position(|r| r.path == path),
+            Mode::Table => match path {
+                [row] => self.table_rows.iter().position(|r| r == row),
+                _ => None,
+            },
+            Mode::Text => None,
+        }
+    }
+
+    fn is_selected(&self, path: &[usize]) -> bool {
+        self.selection.iter().any(|p| p == path)
+    }
+
+    fn select_only(&mut self, path: JsonPath) {
+        self.selection = vec![path.clone()];
+        self.cursor = Some(path.clone());
+        self.anchor = Some(path);
+    }
+
+    /// Selects every row between the anchor and `path`.
+    fn select_range_to(&mut self, path: JsonPath) {
+        let visible = self.visible_paths();
+        let anchor = self.anchor.clone().unwrap_or_else(|| path.clone());
+        let a = visible.iter().position(|p| *p == anchor);
+        let b = visible.iter().position(|p| *p == path);
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                let (lo, hi) = (a.min(b), a.max(b));
+                self.selection = visible[lo..=hi].to_vec();
+            }
+            _ => self.selection = vec![path.clone()],
+        }
+        self.cursor = Some(path);
+    }
+
+    fn toggle_selected(&mut self, path: JsonPath) {
+        if let Some(at) = self.selection.iter().position(|p| *p == path) {
+            self.selection.remove(at);
+        } else {
+            self.selection.push(path.clone());
+        }
+        self.cursor = Some(path.clone());
+        self.anchor = Some(path);
+    }
+
+    fn click_node(
+        &mut self,
+        path: JsonPath,
+        modifiers: &Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        window.focus(&self.focus);
+        if modifiers.shift {
+            self.select_range_to(path);
+        } else if is_secondary(modifiers) {
+            self.toggle_selected(path);
+        } else {
+            self.select_only(path);
+        }
+        cx.notify();
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible_paths();
+        self.selection = visible
+            .into_iter()
+            .filter(|p| !p.is_empty() || self.mode == Mode::Table)
+            .collect();
+        cx.notify();
+    }
+
+    /// Moves the cursor by `delta` rows (or to an end), growing the selection with `extend`.
+    fn move_cursor(&mut self, target: CursorMove, extend: bool, cx: &mut Context<Self>) {
+        let visible = self.visible_paths();
+        if visible.is_empty() {
+            return;
+        }
+        let current = self
+            .cursor
+            .as_ref()
+            .and_then(|c| visible.iter().position(|p| p == c));
+        let last = visible.len() - 1;
+        let next = match (target, current) {
+            (CursorMove::By(delta), Some(i)) => {
+                (i as isize + delta).clamp(0, last as isize) as usize
+            }
+            (CursorMove::By(delta), None) => {
+                if delta < 0 {
+                    last
+                } else {
+                    0
+                }
+            }
+            (CursorMove::First, _) => 0,
+            (CursorMove::Last, _) => last,
+        };
+        let path = visible[next].clone();
+        if extend {
+            self.select_range_to(path.clone());
+        } else {
+            self.select_only(path.clone());
+        }
+        self.scroll_to(next);
+        cx.notify();
+    }
+
+    fn scroll_to(&self, row: usize) {
+        match self.mode {
+            Mode::Tree => self.tree_scroll.scroll_to_item(row, ScrollStrategy::Top),
+            Mode::Table => self.table_scroll.scroll_to_item(row, ScrollStrategy::Top),
+            Mode::Text => {}
+        }
+    }
+
+    // ---- keyboard ---------------------------------------------------------
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.as_str();
+        if self.dialog.is_some() {
+            if key == "escape" {
+                self.close_dialog(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.menu.is_some() {
+            if key == "escape" {
+                self.menu = None;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // Inside Text the editor owns the keys, and an open input (an edit
+        // or the search field) keeps its own.
+        if self.mode == Mode::Text || self.edit.is_some() || !self.focus.is_focused(window) {
+            return;
+        }
+        let modifiers = keystroke.modifiers;
+        if modifiers.alt || modifiers.function {
+            return;
+        }
+        let shift = modifiers.shift;
+        let mut handled = true;
+        if is_secondary(&modifiers) {
+            match (key, shift) {
+                ("z", false) => self.undo(cx),
+                ("z", true) => self.redo(cx),
+                ("y", false) if Os::current() != Os::Mac => self.redo(cx),
+                ("c", _) => self.copy_selection(false, cx),
+                ("x", _) => self.copy_selection(true, cx),
+                ("v", _) => self.paste_clipboard(window, cx),
+                ("d", _) => self.duplicate_selection(cx),
+                ("a", _) => self.select_all(cx),
+                _ => handled = false,
+            }
+        } else if modifiers.platform || modifiers.control {
+            return;
+        } else {
+            match key {
+                "up" => self.move_cursor(CursorMove::By(-1), shift, cx),
+                "down" => self.move_cursor(CursorMove::By(1), shift, cx),
+                "pageup" => self.move_cursor(CursorMove::By(-12), shift, cx),
+                "pagedown" => self.move_cursor(CursorMove::By(12), shift, cx),
+                "home" => self.move_cursor(CursorMove::First, shift, cx),
+                "end" => self.move_cursor(CursorMove::Last, shift, cx),
+                "left" => self.key_left(cx),
+                "right" => self.key_right(cx),
+                "space" => {
+                    if let Some(path) = self.cursor.clone() {
+                        if self
+                            .doc
+                            .as_ref()
+                            .and_then(|d| d.get(&path))
+                            .is_some_and(Value::is_container)
+                        {
+                            self.toggle(path, cx);
+                        }
+                    }
+                }
+                "enter" => self.key_enter(window, cx),
+                "f2" => {
+                    if let Some(path) = self.cursor.clone() {
+                        self.begin_key_edit(path, window, cx);
+                    }
+                }
+                "delete" | "backspace" => self.delete_selection(cx),
+                "escape" => {
+                    self.selection.clear();
+                    cx.notify();
+                }
+                _ => handled = false,
+            }
+        }
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    fn key_left(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Tree {
+            return;
+        }
+        let Some(path) = self.cursor.clone() else {
+            return;
+        };
+        let open = self.tree_rows.iter().any(|r| r.path == path && r.open);
+        if open && !self.query_active() {
+            self.expanded.remove(&path);
+            cx.notify();
+        } else if let Some((_, parent)) = path.split_last() {
+            self.select_only(parent.to_vec());
+            if let Some(ix) = self.row_index_of(parent) {
+                self.scroll_to(ix);
+            }
+            cx.notify();
+        }
+    }
+
+    fn key_right(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Tree {
+            return;
+        }
+        let Some(path) = self.cursor.clone() else {
+            self.move_cursor(CursorMove::First, false, cx);
+            return;
+        };
+        let Some(row) = self.tree_rows.iter().find(|r| r.path == path) else {
+            return;
+        };
+        if row.is_container() && !row.open {
+            self.expanded.insert(path);
+            cx.notify();
+        } else if row.open {
+            self.move_cursor(CursorMove::By(1), false, cx);
+        }
+    }
+
+    fn key_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.cursor.clone() else {
+            return;
+        };
+        let is_container = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.get(&path))
+            .is_some_and(Value::is_container);
+        match (self.mode, is_container) {
+            (Mode::Tree, true) => self.toggle(path, cx),
+            (Mode::Tree, false) => self.begin_value_edit(path, window, cx),
+            _ => {}
+        }
+    }
+
+    fn query_active(&self) -> bool {
+        !self.query.is_empty()
+    }
+
+    // ---- structure edits --------------------------------------------------
+
+    fn targets(&self) -> Vec<JsonPath> {
+        let mut paths = top_level_paths(&self.selection);
+        if paths.is_empty() {
+            if let Some(cursor) = self.cursor.clone() {
+                paths.push(cursor);
+            }
+        }
+        paths
+    }
+
     fn add_child(&mut self, parent: JsonPath, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self
             .doc
@@ -1409,6 +2021,7 @@ impl JsonView {
                 });
                 if let Some((path, key)) = added {
                     self.expanded.insert(parent);
+                    self.select_only(path.clone());
                     self.start_edit(EditTarget::Key(path), &key, window, cx);
                 }
             }
@@ -1419,6 +2032,7 @@ impl JsonView {
                 });
                 if let Some(path) = added {
                     self.expanded.insert(parent);
+                    self.select_only(path.clone());
                     self.start_edit(EditTarget::Value(path), "null", window, cx);
                 }
             }
@@ -1427,15 +2041,371 @@ impl JsonView {
         cx.notify();
     }
 
+    /// Adds a new empty value, object or list at the cursor: inside it when it
+    /// is a list or an object, otherwise right after it.
+    fn insert_new(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.cursor.clone().unwrap_or_default();
+        let value = match kind {
+            Kind::Object => Value::Object(Vec::new()),
+            Kind::Array => Value::Array(Vec::new()),
+            _ => Value::Null,
+        };
+        let added = self.mutate(cx, |doc| doc.insert_near(&target, value));
+        if let Some((path, key)) = added {
+            self.expand_to(&path);
+            self.select_only(path.clone());
+            match (key, kind) {
+                (Some(key), _) => self.start_edit(EditTarget::Key(path), &key, window, cx),
+                (None, Kind::Null) => self.start_edit(EditTarget::Value(path), "null", window, cx),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    fn insert_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let added = self.mutate(cx, |doc| {
+            doc.insert_item(&[], index, Value::Object(Vec::new()))
+        });
+        if let Some(path) = added {
+            self.select_only(path);
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
     fn duplicate_node(&mut self, path: JsonPath, cx: &mut Context<Self>) {
         self.edit = None;
-        self.mutate(cx, |doc| doc.duplicate(&path));
+        if let Some(copy) = self.mutate(cx, |doc| doc.duplicate(&path)) {
+            self.select_only(copy);
+        }
+    }
+
+    fn duplicate_selection(&mut self, cx: &mut Context<Self>) {
+        let paths = self.targets();
+        if paths.is_empty() {
+            return;
+        }
+        self.edit = None;
+        if let Some(copies) = self.mutate(cx, |doc| doc.duplicate_many(&paths)) {
+            self.cursor = copies.last().cloned();
+            self.anchor = copies.first().cloned();
+            self.selection = copies;
+            cx.notify();
+        }
     }
 
     fn delete_node(&mut self, path: JsonPath, cx: &mut Context<Self>) {
         self.edit = None;
         self.mutate(cx, |doc| doc.delete(&path).map(|_| ()));
     }
+
+    fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        let paths = self.targets();
+        if paths.is_empty() {
+            return;
+        }
+        self.edit = None;
+        let cursor_row = self.cursor.as_ref().and_then(|c| self.row_index_of(c));
+        if self.mutate(cx, |doc| doc.remove_many(&paths)).is_some() {
+            // Keep the cursor near where it was, so Delete can be pressed again.
+            if let Some(row) = cursor_row {
+                self.cursor_near(row);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Puts the cursor on the row at (or just above) the old row number.
+    fn cursor_near(&mut self, row: usize) {
+        let count = match (self.mode, self.doc.as_ref()) {
+            (Mode::Table, Some(doc)) => doc.child_count(),
+            _ => 0,
+        };
+        if self.mode == Mode::Table && count > 0 {
+            self.select_only(vec![row.min(count - 1)]);
+        }
+    }
+
+    fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let paths = self.targets();
+        let entries = match self.doc.as_ref() {
+            Some(doc) => doc.clip_entries(&paths),
+            None => return,
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let text = clip_text(&entries, &self.style.indent);
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        let count = entries.len();
+        self.clip = Some((text, entries));
+        if cut {
+            self.delete_selection(cx);
+        } else {
+            let what = if count == 1 { "1 item" } else { "items" };
+            self.notify_user(
+                if count == 1 {
+                    format!("Copied {what}")
+                } else {
+                    format!("Copied {count} {what}")
+                },
+                false,
+            );
+            cx.notify();
+        }
+    }
+
+    fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.notify_user("The clipboard has no text", true);
+            cx.notify();
+            return;
+        };
+        if text.trim().is_empty() {
+            self.notify_user("The clipboard has no text", true);
+            cx.notify();
+            return;
+        }
+        let entries = match &self.clip {
+            Some((copied, entries)) if *copied == text => entries.clone(),
+            _ => vec![(None, parse_clip(&text))],
+        };
+        let target = if self.mode == Mode::Table {
+            Vec::new()
+        } else {
+            self.cursor.clone().unwrap_or_default()
+        };
+        let pasted = self.mutate(cx, |doc| doc.paste_entries(&target, entries));
+        if let Some(paths) = pasted {
+            self.expand_to(&target);
+            self.expanded.insert(target);
+            if let Some(first) = paths.first() {
+                self.expand_to(first);
+                self.anchor = Some(first.clone());
+            }
+            self.cursor = paths.last().cloned();
+            self.selection = paths;
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn convert_node(&mut self, path: JsonPath, to: ConvertTo, cx: &mut Context<Self>) {
+        if self.mutate(cx, |doc| doc.convert_node(&path, to)).is_some() {
+            self.select_only(path);
+        }
+    }
+
+    fn extract_node(&mut self, path: JsonPath, cx: &mut Context<Self>) {
+        let value = self.doc.as_ref().and_then(|d| d.get(&path)).cloned();
+        let Some(value) = value else {
+            return;
+        };
+        if self.mutate(cx, |doc| doc.set(&[], value)).is_some() {
+            self.expanded.clear();
+            self.expanded.insert(Vec::new());
+            self.notify_user("Extracted: the file now holds only that value", false);
+        }
+    }
+
+    fn toggle_bool(&mut self, path: JsonPath, cx: &mut Context<Self>) {
+        let current = match self.doc.as_ref().and_then(|d| d.get(&path)) {
+            Some(Value::Bool(b)) => *b,
+            _ => return,
+        };
+        self.mutate(cx, |doc| doc.set(&path, Value::Bool(!current)));
+    }
+
+    fn drop_nodes(
+        &mut self,
+        dragged: &DragNodes,
+        target: JsonPath,
+        slot: DropSlot,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_target = None;
+        let count = self
+            .doc
+            .as_ref()
+            .map(|d| d.child_count_at(&target))
+            .unwrap_or(0);
+        let Some((parent, index)) = drop_destination(&target, slot, count) else {
+            return;
+        };
+        let moved = self.mutate(cx, |doc| doc.move_nodes(&dragged.paths, &parent, index));
+        if let Some(paths) = moved {
+            self.expanded.insert(parent);
+            for path in &paths {
+                self.expand_to(path);
+            }
+            self.cursor = paths.last().cloned();
+            self.anchor = paths.first().cloned();
+            self.selection = paths;
+        }
+        cx.notify();
+    }
+
+    fn sort_by_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.table_cols.get(column).map(|c| c.path.clone()) else {
+            return;
+        };
+        let descending = matches!(&self.table_sort, Some((p, false)) if *p == path);
+        if self
+            .mutate(cx, |doc| doc.sort_rows_by(&path, descending))
+            .is_some()
+        {
+            self.table_sort = Some((path, descending));
+            cx.notify();
+        }
+    }
+
+    // ---- context menu -----------------------------------------------------
+
+    fn menu_entries(&self, path: &[usize]) -> Vec<MenuEntry> {
+        let Some(doc) = self.doc.as_ref() else {
+            return Vec::new();
+        };
+        let Some(value) = doc.get(path) else {
+            return Vec::new();
+        };
+        let is_root = path.is_empty();
+        let mut out: Vec<MenuEntry> = Vec::new();
+        let sep = |out: &mut Vec<MenuEntry>| {
+            if out.last().is_some_and(|e| e.cmd.is_some()) {
+                out.push(MenuEntry::separator());
+            }
+        };
+        if self.mode == Mode::Table {
+            out.push(MenuEntry::item(MenuCmd::InsertRowAbove, "Insert row above"));
+            out.push(MenuEntry::item(MenuCmd::InsertRowBelow, "Insert row below"));
+            out.push(MenuEntry::item(MenuCmd::Duplicate, "Duplicate"));
+            sep(&mut out);
+            out.push(MenuEntry::item(MenuCmd::Cut, "Cut"));
+            out.push(MenuEntry::item(MenuCmd::Copy, "Copy"));
+            out.push(MenuEntry::item(MenuCmd::Paste, "Paste"));
+            sep(&mut out);
+            out.push(MenuEntry {
+                danger: true,
+                ..MenuEntry::item(MenuCmd::Remove, "Remove")
+            });
+            return out;
+        }
+        if doc.key_at(path).is_some() {
+            out.push(MenuEntry::item(MenuCmd::EditKey, "Edit key"));
+        }
+        if !value.is_container() {
+            out.push(MenuEntry::item(MenuCmd::EditValue, "Edit value"));
+        }
+        if !is_root {
+            out.push(MenuEntry::item(MenuCmd::Duplicate, "Duplicate"));
+        }
+        sep(&mut out);
+        if !is_root {
+            out.push(MenuEntry::item(MenuCmd::Cut, "Cut"));
+        }
+        out.push(MenuEntry::item(MenuCmd::Copy, "Copy"));
+        out.push(MenuEntry::item(MenuCmd::Paste, "Paste"));
+        sep(&mut out);
+        if value.is_container() {
+            out.push(MenuEntry::item(MenuCmd::InsertValue, "Add value"));
+            out.push(MenuEntry::item(MenuCmd::InsertObject, "Add object"));
+            out.push(MenuEntry::item(MenuCmd::InsertArray, "Add list"));
+        } else if !is_root {
+            out.push(MenuEntry::item(MenuCmd::InsertValue, "Insert value after"));
+            out.push(MenuEntry::item(
+                MenuCmd::InsertObject,
+                "Insert object after",
+            ));
+            out.push(MenuEntry::item(MenuCmd::InsertArray, "Insert list after"));
+        }
+        sep(&mut out);
+        for (to, cmd, label) in [
+            (ConvertTo::Object, MenuCmd::ToObject, "Convert to object"),
+            (ConvertTo::Array, MenuCmd::ToArray, "Convert to list"),
+            (ConvertTo::Value, MenuCmd::ToValue, "Convert to value"),
+        ] {
+            if doc.can_convert(path, to) {
+                out.push(MenuEntry::item(cmd, label));
+            }
+        }
+        sep(&mut out);
+        if value.is_container() {
+            out.push(MenuEntry::item(MenuCmd::Sort, "Sort…"));
+            out.push(MenuEntry::item(MenuCmd::Transform, "Transform…"));
+        }
+        if value.is_container() && !is_root {
+            out.push(MenuEntry::item(MenuCmd::Extract, "Extract"));
+        }
+        if !is_root {
+            sep(&mut out);
+            out.push(MenuEntry {
+                danger: true,
+                ..MenuEntry::item(MenuCmd::Remove, "Remove")
+            });
+        }
+        while out.last().is_some_and(|e| e.cmd.is_none()) {
+            out.pop();
+        }
+        out
+    }
+
+    fn open_menu(
+        &mut self,
+        path: JsonPath,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus);
+        self.edit = None;
+        if !self.is_selected(&path) {
+            self.select_only(path.clone());
+        } else {
+            self.cursor = Some(path.clone());
+        }
+        let entries = self.menu_entries(&path);
+        self.menu = if entries.is_empty() {
+            None
+        } else {
+            Some(ContextMenu { position, entries })
+        };
+        cx.notify();
+    }
+
+    fn run_menu(&mut self, cmd: MenuCmd, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let path = self.cursor.clone().unwrap_or_default();
+        match cmd {
+            MenuCmd::EditKey => self.begin_key_edit(path, window, cx),
+            MenuCmd::EditValue => self.begin_value_edit(path, window, cx),
+            MenuCmd::Duplicate => self.duplicate_selection(cx),
+            MenuCmd::Cut => self.copy_selection(true, cx),
+            MenuCmd::Copy => self.copy_selection(false, cx),
+            MenuCmd::Paste => self.paste_clipboard(window, cx),
+            MenuCmd::InsertValue => self.insert_new(Kind::Null, window, cx),
+            MenuCmd::InsertObject => self.insert_new(Kind::Object, window, cx),
+            MenuCmd::InsertArray => self.insert_new(Kind::Array, window, cx),
+            MenuCmd::InsertRowAbove => {
+                let row = path.first().copied().unwrap_or(0);
+                self.insert_row(row, window, cx);
+            }
+            MenuCmd::InsertRowBelow => {
+                let row = path.first().map(|r| r + 1).unwrap_or(0);
+                self.insert_row(row, window, cx);
+            }
+            MenuCmd::ToObject => self.convert_node(path, ConvertTo::Object, cx),
+            MenuCmd::ToArray => self.convert_node(path, ConvertTo::Array, cx),
+            MenuCmd::ToValue => self.convert_node(path, ConvertTo::Value, cx),
+            MenuCmd::Sort => self.open_sort_dialog(path, cx),
+            MenuCmd::Transform => self.open_transform_dialog(path, window, cx),
+            MenuCmd::Extract => self.extract_node(path, cx),
+            MenuCmd::Remove => self.delete_selection(cx),
+        }
+        cx.notify();
+    }
+
+    // ---- inline editing ---------------------------------------------------
 
     fn begin_value_edit(&mut self, path: JsonPath, window: &mut Window, cx: &mut Context<Self>) {
         let Some(value) = self.doc.as_ref().and_then(|d| d.get(&path)) else {
@@ -1463,7 +2433,7 @@ impl JsonView {
     fn begin_cell_edit(
         &mut self,
         row: usize,
-        key: String,
+        column: Column,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1471,10 +2441,10 @@ impl JsonView {
             .doc
             .as_ref()
             .and_then(|d| d.get(&[row]))
-            .and_then(|item| item.member(&key))
+            .and_then(|item| column.cell(item))
             .map(|v| v.to_compact())
             .unwrap_or_default();
-        self.start_edit(EditTarget::Cell { row, key }, &initial, window, cx);
+        self.start_edit(EditTarget::Cell { row, column }, &initial, window, cx);
     }
 
     fn start_edit(
@@ -1484,6 +2454,7 @@ impl JsonView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.menu = None;
         let theme_name = self.theme_name.clone();
         let input = cx.new(|cx| {
             let mut editor = Editor::new(true, cx).with_padding(4.0, 0.0);
@@ -1550,6 +2521,9 @@ impl JsonView {
             cx.notify();
             return;
         }
+        let selection = self.selection.clone();
+        let cursor = self.cursor.clone();
+        let mut changed = false;
         match edit.target.clone() {
             EditTarget::Key(path) => {
                 let current = self
@@ -1558,21 +2532,25 @@ impl JsonView {
                     .and_then(|d| d.key_at(&path))
                     .map(str::to_string);
                 if current.as_deref() != Some(text.as_str()) {
-                    self.mutate(cx, |doc| doc.rename_key(&path, &text));
+                    changed = self
+                        .mutate(cx, |doc| doc.rename_key(&path, &text))
+                        .is_some();
                 }
             }
             EditTarget::Value(path) => match parse_value_text(&text) {
                 Ok(value) => {
-                    self.mutate(cx, |doc| doc.set(&path, value));
+                    changed = self.mutate(cx, |doc| doc.set(&path, value)).is_some();
                 }
                 Err(message) => {
                     self.edit = Some(edit);
                     self.notify_user(message, true);
                 }
             },
-            EditTarget::Cell { row, key } => match parse_value_text(&text) {
+            EditTarget::Cell { row, column } => match parse_value_text(&text) {
                 Ok(value) => {
-                    self.mutate(cx, |doc| doc.put_key(&[row], &key, value));
+                    changed = self
+                        .mutate(cx, |doc| set_cell(doc, row, &column, value))
+                        .is_some();
                 }
                 Err(message) => {
                     self.edit = Some(edit);
@@ -1580,9 +2558,217 @@ impl JsonView {
                 }
             },
         }
+        if changed {
+            self.selection = selection;
+            self.cursor = cursor;
+        }
         cx.notify();
     }
 
+    // ---- search -----------------------------------------------------------
+
+    /// Paths (tree) or `[row]` (table) of the matches in the rows shown.
+    fn hit_paths(&self) -> Vec<JsonPath> {
+        match self.mode {
+            Mode::Tree => self
+                .tree_rows
+                .iter()
+                .filter(|r| r.matched)
+                .map(|r| r.path.clone())
+                .collect(),
+            Mode::Table => self.table_rows.iter().map(|&r| vec![r]).collect(),
+            Mode::Text => Vec::new(),
+        }
+    }
+
+    /// Moves to the next (or previous) match and shows it.
+    fn step_hit(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.query.is_empty() {
+            return;
+        }
+        if self.mode == Mode::Text {
+            let ranges = self.text_editor.read(cx).find_ranges(&self.query);
+            if ranges.is_empty() {
+                self.search_hits = 0;
+                cx.notify();
+                return;
+            }
+            let n = ranges.len();
+            self.search_active = if forward {
+                (self.search_active + 1) % n
+            } else {
+                (self.search_active + n - 1) % n
+            };
+            let active = ranges[self.search_active].clone();
+            self.search_hits = n;
+            self.text_editor.update(cx, |editor, cx| {
+                editor.set_search(ranges, Some(active.clone()), cx);
+                editor.select(active, cx);
+            });
+            cx.notify();
+            return;
+        }
+        let hits = self.hit_paths();
+        if hits.is_empty() {
+            return;
+        }
+        let n = hits.len();
+        self.search_active = if forward {
+            (self.search_active + 1) % n
+        } else {
+            (self.search_active + n - 1) % n
+        };
+        let path = hits[self.search_active].clone();
+        self.select_only(path.clone());
+        if let Some(ix) = self.row_index_of(&path) {
+            self.scroll_to(ix);
+        }
+        cx.notify();
+    }
+
+    fn replace_current(&mut self, cx: &mut Context<Self>) {
+        let find = self.query.clone();
+        if find.is_empty() {
+            return;
+        }
+        let with = self.replace_editor.read(cx).text().to_string();
+        if self.mode == Mode::Text {
+            let ranges = self.text_editor.read(cx).find_ranges(&find);
+            let Some(range) = ranges
+                .get(self.search_active.min(ranges.len().saturating_sub(1)))
+                .cloned()
+            else {
+                return;
+            };
+            self.edit_text_quietly(cx, |editor, cx| {
+                editor.replace_at(range, &with, cx);
+                true
+            });
+            return;
+        }
+        let hits = self.hit_paths();
+        let Some(path) = hits
+            .get(self.search_active.min(hits.len().saturating_sub(1)))
+            .cloned()
+        else {
+            return;
+        };
+        let only = if self.mode == Mode::Table {
+            None
+        } else {
+            Some(path.clone())
+        };
+        // In the table a hit is a whole row.
+        let replaced = if self.mode == Mode::Table {
+            self.mutate(cx, |doc| {
+                Ok(match doc.get_mut(&path) {
+                    Some(row) => row.replace_text(&find, &with, None),
+                    None => 0,
+                })
+            })
+        } else {
+            self.mutate(cx, |doc| {
+                Ok(doc.replace_text(&find, &with, only.as_deref()))
+            })
+        };
+        self.report_replaced(replaced);
+        cx.notify();
+    }
+
+    fn replace_all(&mut self, cx: &mut Context<Self>) {
+        let find = self.query.clone();
+        if find.is_empty() {
+            return;
+        }
+        let with = self.replace_editor.read(cx).text().to_string();
+        if self.mode == Mode::Text {
+            let n = std::cell::Cell::new(0);
+            let find_ref = &find;
+            let with_ref = &with;
+            self.edit_text_quietly(cx, |editor, cx| {
+                n.set(editor.replace_all_matches(find_ref, with_ref, cx));
+                n.get() > 0
+            });
+            self.report_replaced(Some(n.get()));
+            cx.notify();
+            return;
+        }
+        let replaced = self.mutate(cx, |doc| Ok(doc.replace_text(&find, &with, None)));
+        self.report_replaced(replaced);
+        cx.notify();
+    }
+
+    fn report_replaced(&mut self, count: Option<usize>) {
+        match count {
+            Some(0) => self.notify_user("Nothing was replaced", true),
+            Some(n) => self.notify_user(
+                format!(
+                    "Replaced in {n} {}",
+                    if n == 1 { "place" } else { "places" }
+                ),
+                false,
+            ),
+            None => {}
+        }
+    }
+
+    // ---- dialogs ----------------------------------------------------------
+
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn open_sort_dialog(&mut self, path: JsonPath, cx: &mut Context<Self>) {
+        let Some(value) = self.doc.as_ref().and_then(|d| d.get(&path)) else {
+            return;
+        };
+        let is_list = matches!(value, Value::Array(_));
+        let fields = if is_list {
+            item_fields(value)
+        } else {
+            Vec::new()
+        };
+        self.dialog = Some(Dialog::Sort(SortDialog {
+            path,
+            is_list,
+            fields,
+            property: String::new(),
+            descending: false,
+        }));
+        cx.notify();
+    }
+
+    fn apply_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Sort(dialog)) = self.dialog.take() else {
+            return;
+        };
+        let spec = SortSpec {
+            property: dialog.property.clone(),
+            descending: dialog.descending,
+        };
+        let path = dialog.path.clone();
+        if self.mutate(cx, |doc| doc.sort_node(&path, &spec)).is_some() {
+            self.notify_user("Sorted", false);
+        }
+        window.focus(&self.focus);
+        cx.notify();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CursorMove {
+    By(isize),
+    First,
+    Last,
+}
+
+// ---------------------------------------------------------------------------
+// Rows and rendering
+// ---------------------------------------------------------------------------
+
+impl JsonView {
     // ---- derived rows ---------------------------------------------------
 
     fn refresh_tree(&mut self) {
@@ -1610,10 +2796,14 @@ impl JsonView {
         }
         self.tree_rows = rows;
         self.search_hits = hits;
+        if hits > 0 {
+            self.search_active = self.search_active.min(hits - 1);
+        }
     }
 
     fn refresh_table(&mut self) {
         self.table_cols.clear();
+        self.table_widths.clear();
         self.table_rows.clear();
         let Some(doc) = self.doc.as_ref() else {
             return;
@@ -1626,18 +2816,29 @@ impl JsonView {
         };
         let query = self.query.to_lowercase();
         self.table_rows = (0..items.len())
-            .filter(|&i| {
-                query.is_empty()
-                    || match &items[i] {
-                        Value::Object(entries) => entries.iter().any(|(k, v)| {
-                            k.to_lowercase().contains(&query)
-                                || v.to_compact().to_lowercase().contains(&query)
-                        }),
-                        _ => false,
-                    }
-            })
+            .filter(|&i| query.is_empty() || items[i].to_compact().to_lowercase().contains(&query))
             .collect();
         self.search_hits = self.table_rows.len();
+        if self.search_hits > 0 {
+            self.search_active = self.search_active.min(self.search_hits - 1);
+        }
+        self.table_widths = columns
+            .iter()
+            .map(|column| {
+                let mut chars = column.label().chars().count().max(4);
+                for item in items.iter().take(200) {
+                    if let Some(cell) = column.cell(item) {
+                        let shown = match cell {
+                            Value::String(s) => s.chars().count() + 2,
+                            Value::Array(_) | Value::Object(_) => 12,
+                            other => other.to_compact().chars().count(),
+                        };
+                        chars = chars.max(shown);
+                    }
+                }
+                (chars as f32 * 7.4 + 28.0).clamp(MIN_COL_W, MAX_COL_W)
+            })
+            .collect();
         self.table_cols = columns;
     }
 
@@ -1655,6 +2856,7 @@ impl JsonView {
     ) -> Vec<AnyElement> {
         let theme = Theme::for_name(&self.theme_name, window.appearance());
         let start = range.start;
+        let dragging = cx.has_active_drag();
         let rows: Vec<TreeRow> = self
             .tree_rows
             .get(range)
@@ -1662,7 +2864,7 @@ impl JsonView {
             .unwrap_or_default();
         let mut out = Vec::with_capacity(rows.len());
         for (i, row) in rows.iter().enumerate() {
-            out.push(self.tree_row_element(start + i, row, &theme, cx));
+            out.push(self.tree_row_element(start + i, row, &theme, dragging, cx));
         }
         out
     }
@@ -1675,6 +2877,7 @@ impl JsonView {
     ) -> Vec<AnyElement> {
         let theme = Theme::for_name(&self.theme_name, window.appearance());
         let start = range.start;
+        let dragging = cx.has_active_drag();
         let indices: Vec<usize> = self
             .table_rows
             .get(range)
@@ -1682,7 +2885,7 @@ impl JsonView {
             .unwrap_or_default();
         let mut out = Vec::with_capacity(indices.len());
         for (i, row) in indices.into_iter().enumerate() {
-            out.push(self.table_row_element(start + i, row, &theme, cx));
+            out.push(self.table_row_element(start + i, row, &theme, dragging, cx));
         }
         out
     }
@@ -1694,16 +2897,39 @@ impl JsonView {
             .map(|e| e.input.clone())
     }
 
+    /// The drag payload for a row: the whole selection when the row is part
+    /// of it, else just the row.
+    fn drag_payload(&self, path: &[usize], label: Option<&str>) -> DragNodes {
+        let paths = if self.is_selected(path) && self.selection.len() > 1 {
+            top_level_paths(&self.selection)
+        } else {
+            vec![path.to_vec()]
+        };
+        let label = if paths.len() > 1 {
+            format!("{} items", paths.len())
+        } else {
+            label.unwrap_or("value").to_string()
+        };
+        DragNodes { paths, label }
+    }
+
     fn tree_row_element(
         &self,
         ix: usize,
         row: &TreeRow,
         theme: &Theme,
+        dragging: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path = row.path.clone();
         let is_root = path.is_empty();
         let container = row.is_container();
+        let selected = self.is_selected(&path);
+        let drop = self
+            .drop_target
+            .as_ref()
+            .filter(|t| dragging && t.path == path)
+            .map(|t| t.slot);
         let key_input = self.edit_input_for(|t| matches!(t, EditTarget::Key(p) if *p == path));
         let value_input = self.edit_input_for(|t| matches!(t, EditTarget::Value(p) if *p == path));
 
@@ -1723,9 +2949,12 @@ impl JsonView {
                     app_icon::icon(name, 12.0).text_color(theme.muted)
                 }))
                 .when(container, |el| {
-                    el.cursor(CursorStyle::PointingHand).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(p.clone(), cx)),
-                    )
+                    el.cursor(CursorStyle::PointingHand).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle(p.clone(), cx)
+                        },
+                    ))
                 })
         };
 
@@ -1761,6 +2990,7 @@ impl JsonView {
                         el.cursor(CursorStyle::IBeam).on_click(cx.listener(
                             move |this, ev: &ClickEvent, window, cx| {
                                 if ev.click_count() >= 2 {
+                                    cx.stop_propagation();
                                     this.begin_key_edit(p.clone(), window, cx);
                                 }
                             },
@@ -1799,31 +3029,89 @@ impl JsonView {
                 .into_any_element(),
             None => {
                 let p = path.clone();
+                let p_bool = path.clone();
                 div()
-                    .id(("tree-value", ix))
                     .flex_1()
                     .min_w(px(0.0))
-                    .truncate()
-                    .text_color(value_colour(row.kind, theme))
-                    .child(row.preview.clone())
-                    .when(!container, |el| {
-                        el.cursor(CursorStyle::IBeam).on_click(cx.listener(
-                            move |this, ev: &ClickEvent, window, cx| {
-                                if ev.click_count() >= 2 {
-                                    this.begin_value_edit(p.clone(), window, cx);
-                                }
-                            },
-                        ))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden()
+                    .when(row.kind == Kind::Bool, |el| {
+                        el.child(
+                            div()
+                                .id(("tree-bool", ix))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(if row.flag { theme.accent } else { theme.border })
+                                .when(row.flag, |b| b.bg(theme.accent))
+                                .cursor(CursorStyle::PointingHand)
+                                .children(
+                                    row.flag.then(|| {
+                                        app_icon::icon("tick02", 10.0).text_color(theme.bg)
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_bool(p_bool.clone(), cx);
+                                })),
+                        )
                     })
-                    .when(container, |el| {
-                        el.cursor(CursorStyle::PointingHand).on_click(cx.listener(
-                            move |this, ev: &ClickEvent, _, cx| {
-                                if ev.click_count() >= 2 {
-                                    this.toggle(path.clone(), cx);
-                                }
-                            },
-                        ))
-                    })
+                    .children(row.colour.map(|(r, g, b)| {
+                        div()
+                            .flex_shrink_0()
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(rgb((u32::from(r) << 16)
+                                | (u32::from(g) << 8)
+                                | u32::from(b)))
+                    }))
+                    .child(
+                        div()
+                            .id(("tree-value", ix))
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_color(value_colour(row.kind, theme))
+                            .child(row.preview.clone())
+                            .when(!container, |el| {
+                                let p = p.clone();
+                                el.cursor(CursorStyle::IBeam).on_click(cx.listener(
+                                    move |this, ev: &ClickEvent, window, cx| {
+                                        if ev.click_count() >= 2 {
+                                            cx.stop_propagation();
+                                            this.begin_value_edit(p.clone(), window, cx);
+                                        }
+                                    },
+                                ))
+                            })
+                            .when(container, |el| {
+                                el.cursor(CursorStyle::PointingHand).on_click(cx.listener(
+                                    move |this, ev: &ClickEvent, _, cx| {
+                                        if ev.click_count() >= 2 {
+                                            cx.stop_propagation();
+                                            this.toggle(p.clone(), cx);
+                                        }
+                                    },
+                                ))
+                            }),
+                    )
+                    .children(row.stamp.clone().map(|stamp| {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(format!("({stamp})"))
+                    }))
                     .into_any_element()
             }
         };
@@ -1832,43 +3120,73 @@ impl JsonView {
         let p_dup = row.path.clone();
         let p_del = row.path.clone();
         let p_edit = row.path.clone();
-        let actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .flex_shrink_0()
-            .when(container, |el| {
-                el.child(
-                    icon_button(theme, ("tree-add", ix), "plus-sign").on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
+        let p_more = row.path.clone();
+        let actions =
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .children(row.url.clone().map(|url| {
+                    icon_button(theme, ("tree-open", ix), "external-link").on_click(cx.listener(
+                        move |_, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url);
+                        },
+                    ))
+                }))
+                .when(container, |el| {
+                    el.child(icon_button(theme, ("tree-add", ix), "plus-sign").on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
                             this.add_child(p_add.clone(), window, cx)
-                        },
-                    )),
-                )
-            })
-            .when(!container, |el| {
-                el.child(
-                    icon_button(theme, ("tree-edit", ix), "pencil-edit01").on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.begin_value_edit(p_edit.clone(), window, cx)
-                        },
-                    )),
-                )
-            })
-            .when(!is_root, |el| {
-                el.child(
-                    icon_button(theme, ("tree-dup", ix), "copy01").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.duplicate_node(p_dup.clone(), cx),
-                    )),
-                )
+                        }),
+                    ))
+                })
+                .when(!container, |el| {
+                    el.child(
+                        icon_button(theme, ("tree-edit", ix), "pencil-edit01").on_click(
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.begin_value_edit(p_edit.clone(), window, cx)
+                            }),
+                        ),
+                    )
+                })
+                .when(!is_root, |el| {
+                    el.child(
+                        icon_button(theme, ("tree-dup", ix), "copy01").on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.duplicate_node(p_dup.clone(), cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        icon_button(theme, ("tree-del", ix), "trash").on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_node(p_del.clone(), cx)
+                            },
+                        )),
+                    )
+                })
                 .child(
-                    icon_button(theme, ("tree-del", ix), "trash").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.delete_node(p_del.clone(), cx),
+                    icon_button(theme, ("tree-more", ix), "more-horizontal").on_click(cx.listener(
+                        move |this, ev: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_menu(p_more.clone(), ev.position(), window, cx)
+                        },
                     )),
-                )
-            });
+                );
 
+        let p_click = path.clone();
+        let p_menu = path.clone();
+        let p_move = path.clone();
+        let p_drop = path.clone();
+        let drag = (!is_root).then(|| self.drag_payload(&path, row.label.as_deref()));
+        let ghost_theme = *theme;
         div()
             .id(("tree-row", ix))
             .h(px(ROW_H))
@@ -1882,7 +3200,54 @@ impl JsonView {
             .font_family(mono_font())
             .text_size(px(13.0))
             .when(row.matched, |el| el.bg(theme.accent_soft))
+            .when(selected, |el| el.bg(theme.selection))
             .hover(|s| s.bg(theme.hover))
+            .when(drop == Some(DropSlot::Before), |el| {
+                el.border_t_2().border_color(theme.accent)
+            })
+            .when(drop == Some(DropSlot::After), |el| {
+                el.border_b_2().border_color(theme.accent)
+            })
+            .when(drop == Some(DropSlot::Into), |el| {
+                el.bg(theme.accent_soft)
+                    .border_1()
+                    .border_color(theme.accent)
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                this.click_node(p_click.clone(), &ev.modifiers(), window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.open_menu(p_menu.clone(), ev.position, window, cx);
+                }),
+            )
+            .when_some(drag, |el, payload| {
+                el.on_drag(payload, move |drag: &DragNodes, _offset, _window, cx| {
+                    let label = SharedString::from(drag.label.clone());
+                    let theme = ghost_theme;
+                    cx.new(|_| DragGhost { label, theme })
+                })
+            })
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<DragNodes>, _window, cx| {
+                    let dragged = event.drag(cx).clone();
+                    this.hover_drop(&p_move, container, &dragged, event, cx);
+                },
+            ))
+            .on_drop(cx.listener(move |this, dragged: &DragNodes, _, cx| {
+                let slot = this
+                    .drop_target
+                    .as_ref()
+                    .filter(|t| t.path == p_drop)
+                    .map(|t| t.slot)
+                    .unwrap_or(if container {
+                        DropSlot::Into
+                    } else {
+                        DropSlot::After
+                    });
+                this.drop_nodes(dragged, p_drop.clone(), slot, cx);
+            }))
             .child(toggle)
             .child(key_group)
             .child(value_cell)
@@ -1890,17 +3255,64 @@ impl JsonView {
             .into_any_element()
     }
 
+    /// Tracks where a drag over a row would drop.
+    fn hover_drop(
+        &mut self,
+        path: &[usize],
+        container: bool,
+        dragged: &DragNodes,
+        event: &DragMoveEvent<DragNodes>,
+        cx: &mut Context<Self>,
+    ) {
+        let over = event.bounds.contains(&event.event.position);
+        if !over {
+            if self.drop_target.as_ref().is_some_and(|t| t.path == path) {
+                self.drop_target = None;
+                cx.notify();
+            }
+            return;
+        }
+        let height = f32::from(event.bounds.size.height).max(1.0);
+        let fraction = f32::from(event.event.position.y - event.bounds.top()) / height;
+        let mut slot = drop_slot(fraction, container);
+        if path.is_empty() {
+            slot = DropSlot::Into;
+        }
+        // Not onto a dragged row or inside one of them.
+        let blocked = dragged.paths.iter().any(|p| path.starts_with(p));
+        let next = (!blocked).then(|| DropTarget {
+            path: path.to_vec(),
+            slot,
+        });
+        if self.drop_target != next {
+            self.drop_target = next;
+            cx.notify();
+        }
+    }
+
     fn table_row_element(
         &self,
         ix: usize,
         item: usize,
         theme: &Theme,
+        dragging: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let entries: Vec<(String, Value)> = match self.doc.as_ref().and_then(|d| d.get(&[item])) {
-            Some(Value::Object(entries)) => entries.clone(),
-            _ => Vec::new(),
-        };
+        let row_value = self.doc.as_ref().and_then(|d| d.get(&[item]));
+        let path = vec![item];
+        let selected = self.is_selected(&path);
+        let drop = self
+            .drop_target
+            .as_ref()
+            .filter(|t| dragging && t.path == path)
+            .map(|t| t.slot);
+        let p_click = path.clone();
+        let p_menu = path.clone();
+        let p_move = path.clone();
+        let p_drop = path.clone();
+        let p_row_menu = path.clone();
+        let drag = self.drag_payload(&path, Some(&format!("row {item}")));
+        let ghost_theme = *theme;
         let mut row = div()
             .id(("table-row", ix))
             .h(px(ROW_H))
@@ -1911,27 +3323,81 @@ impl JsonView {
             .text_size(px(12.0))
             .border_b_1()
             .border_color(theme.border)
+            .when(self.search_hits > 0 && !self.query.is_empty(), |el| {
+                el.bg(theme.accent_soft)
+            })
+            .when(selected, |el| el.bg(theme.selection))
             .hover(|s| s.bg(theme.hover))
+            .when(drop == Some(DropSlot::Before), |el| {
+                el.border_t_2().border_color(theme.accent)
+            })
+            .when(drop == Some(DropSlot::After), |el| {
+                el.border_b_2().border_color(theme.accent)
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.open_menu(p_row_menu.clone(), ev.position, window, cx);
+                }),
+            )
+            .on_drag_move(cx.listener(
+                move |this, event: &DragMoveEvent<DragNodes>, _window, cx| {
+                    let dragged = event.drag(cx).clone();
+                    this.hover_drop(&p_move, false, &dragged, event, cx);
+                },
+            ))
+            .on_drop(cx.listener(move |this, dragged: &DragNodes, _, cx| {
+                let slot = this
+                    .drop_target
+                    .as_ref()
+                    .filter(|t| t.path == p_drop)
+                    .map(|t| t.slot)
+                    .unwrap_or(DropSlot::After);
+                // A row only moves between rows, never into one.
+                let slot = if slot == DropSlot::Into {
+                    DropSlot::After
+                } else {
+                    slot
+                };
+                this.drop_nodes(dragged, p_drop.clone(), slot, cx);
+            }))
             .child(
                 div()
+                    .id(("table-index", ix))
                     .w(px(INDEX_W))
                     .flex_shrink_0()
                     .px_2()
                     .text_color(theme.muted)
-                    .child(item.to_string()),
+                    .cursor(CursorStyle::PointingHand)
+                    .child(item.to_string())
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        this.click_node(p_click.clone(), &ev.modifiers(), window, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_menu(p_menu.clone(), ev.position, window, cx);
+                        }),
+                    )
+                    .on_drag(drag, move |drag: &DragNodes, _offset, _window, cx| {
+                        let label = SharedString::from(drag.label.clone());
+                        let theme = ghost_theme;
+                        cx.new(|_| DragGhost { label, theme })
+                    }),
             );
 
-        for column in &self.table_cols {
+        for (ci, column) in self.table_cols.iter().enumerate() {
+            let width = self.table_widths.get(ci).copied().unwrap_or(MIN_COL_W);
             let editing = self
                 .edit
                 .as_ref()
-                .map(|e| matches!(&e.target, EditTarget::Cell { row, key } if *row == item && key == column))
+                .map(|e| matches!(&e.target, EditTarget::Cell { row, column: c } if *row == item && c == column))
                 .unwrap_or(false);
-            let cell_value = entries.iter().find(|(k, _)| k == column).map(|(_, v)| v);
             let cell: AnyElement = if editing {
                 let input = self.edit.as_ref().map(|e| e.input.clone());
                 div()
-                    .w(px(COL_W))
+                    .w(px(width))
                     .flex_shrink_0()
                     .h(px(22.0))
                     .px_1()
@@ -1947,17 +3413,15 @@ impl JsonView {
                     )
                     .into_any_element()
             } else {
+                let cell_value = row_value.and_then(|r| column.cell(r));
                 let (text, colour) = match cell_value {
                     Some(v) => (preview_of(v), value_colour(v.kind(), theme)),
                     None => (String::new(), theme.muted),
                 };
-                let key = column.clone();
+                let column = column.clone();
                 div()
-                    .id((
-                        "table-cell",
-                        ix * 100_000 + column_index(&self.table_cols, column),
-                    ))
-                    .w(px(COL_W))
+                    .id(("table-cell", ix * 100_000 + ci))
+                    .w(px(width))
                     .flex_shrink_0()
                     .px_2()
                     .truncate()
@@ -1966,7 +3430,8 @@ impl JsonView {
                     .child(text)
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         if ev.click_count() >= 2 {
-                            this.begin_cell_edit(item, key.clone(), window, cx);
+                            cx.stop_propagation();
+                            this.begin_cell_edit(item, column.clone(), window, cx);
                         }
                     }))
                     .into_any_element()
@@ -1976,6 +3441,7 @@ impl JsonView {
 
         let p_dup = item;
         let p_del = item;
+        let p_more = path.clone();
         row.child(
             div()
                 .w(px(ACTIONS_W))
@@ -1986,13 +3452,27 @@ impl JsonView {
                 .items_center()
                 .child(
                     icon_button(theme, ("table-dup", ix), "copy01").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.duplicate_node(vec![p_dup], cx),
+                        move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.duplicate_node(vec![p_dup], cx)
+                        },
                     )),
                 )
                 .child(
                     icon_button(theme, ("table-del", ix), "trash").on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| this.delete_node(vec![p_del], cx),
+                        move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.delete_node(vec![p_del], cx)
+                        },
                     )),
+                )
+                .child(
+                    icon_button(theme, ("table-more", ix), "more-horizontal").on_click(
+                        cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_menu(p_more.clone(), ev.position(), window, cx)
+                        }),
+                    ),
                 ),
         )
         .into_any_element()
@@ -2000,57 +3480,82 @@ impl JsonView {
 
     fn render_toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let mode = self.mode;
-        let mut bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.surface)
-            .when(theme.glass, |el| {
-                el.rounded_tl(px(crate::window_chrome::PANEL_RADIUS))
-                    .rounded_tr(px(crate::window_chrome::PANEL_RADIUS))
-            })
-            .child(
-                button(theme, "json-format", "Format", false)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.format_doc(cx))),
-            )
-            .child(
-                button(theme, "json-sort-keys", "Sort keys", false)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sort_keys_action(cx))),
-            )
-            .child(
-                button(theme, "json-sort-arrays", "Sort lists", false).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.sort_arrays_action(cx)),
-                ),
-            );
+        let (can_undo, can_redo) = {
+            let editor = self.text_editor.read(cx);
+            (editor.can_undo(), editor.can_redo())
+        };
+        let mut bar =
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.surface)
+                .when(theme.glass, |el| {
+                    el.rounded_tl(px(crate::window_chrome::PANEL_RADIUS))
+                        .rounded_tr(px(crate::window_chrome::PANEL_RADIUS))
+                })
+                .child(
+                    tool_button(theme, "json-undo", "undo", "Undo", false)
+                        .when(!can_undo, |b| b.opacity(0.45))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.undo(cx))),
+                )
+                .child(
+                    tool_button(theme, "json-redo", "redo", "Redo", false)
+                        .when(!can_redo, |b| b.opacity(0.45))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.redo(cx))),
+                )
+                .child(
+                    tool_button(theme, "json-format", "text-format", "Format", false)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.format_doc(cx))),
+                )
+                .child(
+                    tool_button(theme, "json-compact", "compact", "Compact", false)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.compact_doc(cx))),
+                )
+                .child(
+                    tool_button(theme, "json-sort", "sort", "Sort…", false).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| this.open_sort_dialog(Vec::new(), cx),
+                    )),
+                )
+                .child(
+                    tool_button(theme, "json-transform", "transform", "Transform…", false)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.open_transform_dialog(Vec::new(), window, cx)
+                        })),
+                );
 
         if mode == Mode::Tree {
             bar = bar
                 .child(
-                    button(theme, "json-expand", "Expand all", false)
+                    tool_button(theme, "json-expand", "expand-all", "Expand all", false)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.expand_all(cx))),
                 )
                 .child(
-                    button(theme, "json-collapse", "Collapse all", false)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.collapse_all(cx))),
+                    tool_button(
+                        theme,
+                        "json-collapse",
+                        "collapse-all",
+                        "Collapse all",
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.collapse_all(cx))),
                 );
         }
         if mode == Mode::Table {
             bar = bar.child(
-                button(theme, "json-add-row", "+ Row", false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
+                tool_button(theme, "json-add-row", "row-insert", "Add row", false).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
                         let index = this.doc.as_ref().map(|d| d.child_count()).unwrap_or(0);
-                        this.mutate(cx, |doc| {
-                            doc.insert_item(&[], index, Value::Object(Vec::new()))
-                        });
-                        cx.notify();
-                    },
-                )),
+                        this.insert_row(index, window, cx);
+                    }),
+                ),
             );
         }
 
@@ -2059,12 +3564,13 @@ impl JsonView {
         } else if self.search_hits == 0 {
             "No matches".to_string()
         } else {
-            format!("{} found", self.search_hits)
+            format!("{} of {}", self.search_active + 1, self.search_hits)
         };
-        bar.child(div().flex_1())
+        let mut bar = bar
+            .child(div().flex_1())
             .child(
                 div()
-                    .w(px(200.0))
+                    .w(px(180.0))
                     .h(px(24.0))
                     .min_w(px(96.0))
                     .rounded(px(5.0))
@@ -2076,12 +3582,64 @@ impl JsonView {
             )
             .child(
                 div()
-                    .w(px(72.0))
+                    .min_w(px(56.0))
                     .flex_shrink_0()
                     .text_size(px(11.0))
                     .text_color(theme.muted)
                     .child(count),
             )
+            .child(
+                icon_button(theme, "json-hit-prev", "arrow-up01")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_hit(false, cx))),
+            )
+            .child(
+                icon_button(theme, "json-hit-next", "arrow-down01")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.step_hit(true, cx))),
+            )
+            .child(
+                tool_button(
+                    theme,
+                    "json-replace-toggle",
+                    "replace",
+                    "Find and replace",
+                    self.show_replace,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.show_replace = !this.show_replace;
+                    cx.notify();
+                })),
+            );
+        if self.show_replace {
+            bar = bar
+                .child(
+                    div()
+                        .w(px(160.0))
+                        .h(px(24.0))
+                        .min_w(px(96.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.bg)
+                        .overflow_hidden()
+                        .child(self.replace_editor.clone()),
+                )
+                .child(
+                    tool_button(theme, "json-replace-one", "tick02", "Replace", false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.replace_current(cx)),
+                    ),
+                )
+                .child(
+                    tool_button(
+                        theme,
+                        "json-replace-all",
+                        "check-list",
+                        "Replace all",
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.replace_all(cx))),
+                );
+        }
+        bar
     }
 
     fn render_banner(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
@@ -2099,6 +3657,7 @@ impl JsonView {
             .border_color(theme.border)
             .bg(theme.surface);
         if let Some(err) = self.error.as_ref() {
+            let (line, column) = (err.line, err.column);
             col = col.child(
                 div()
                     .flex()
@@ -2113,8 +3672,24 @@ impl JsonView {
                             .text_color(theme.danger)
                             .child(format!("Not valid JSON: {err}")),
                     )
+                    .when(self.mode == Mode::Text, |el| {
+                        el.child(
+                            tool_button(
+                                theme,
+                                "json-goto-error",
+                                "center-focus",
+                                "Show the error",
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.goto_error(line, column, window, cx)
+                                },
+                            )),
+                        )
+                    })
                     .child(
-                        button(theme, "json-repair", "Repair", false)
+                        tool_button(theme, "json-repair", "repair", "Repair", false)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.repair(cx))),
                     ),
             );
@@ -2129,6 +3704,22 @@ impl JsonView {
             );
         }
         Some(col)
+    }
+
+    /// Puts the Text caret on the position a parse error names.
+    fn goto_error(
+        &mut self,
+        line: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let offset = offset_of(&self.text, line, column);
+        let handle = self.text_editor.read(cx).focus_handle(cx);
+        self.text_editor
+            .update(cx, |editor, cx| editor.select(offset..offset, cx));
+        window.focus(&handle);
+        cx.notify();
     }
 
     fn render_text(&self) -> Div {
@@ -2186,7 +3777,7 @@ impl JsonView {
             return message_box(theme, "Nothing matches the search.").into_any_element();
         }
 
-        let total = INDEX_W + COL_W * self.table_cols.len() as f32 + ACTIONS_W;
+        let total = INDEX_W + self.table_widths.iter().sum::<f32>() + ACTIONS_W;
         let mut header = div()
             .flex()
             .flex_row()
@@ -2198,14 +3789,40 @@ impl JsonView {
             .text_size(px(11.0))
             .text_color(theme.muted)
             .child(div().w(px(INDEX_W)).flex_shrink_0().px_2().child("#"));
-        for column in &self.table_cols {
+        for (ci, column) in self.table_cols.iter().enumerate() {
+            let width = self.table_widths.get(ci).copied().unwrap_or(MIN_COL_W);
+            let sorted = self
+                .table_sort
+                .as_ref()
+                .filter(|(path, _)| *path == column.path)
+                .map(|(_, descending)| *descending);
             header = header.child(
                 div()
-                    .w(px(COL_W))
+                    .id(("table-head", ci))
+                    .w(px(width))
                     .flex_shrink_0()
                     .px_2()
-                    .truncate()
-                    .child(column.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.text_color(theme.fg))
+                    .child(div().truncate().child(column.label()))
+                    .children(sorted.map(|descending| {
+                        app_icon::icon(
+                            if descending {
+                                "arrow-down01"
+                            } else {
+                                "arrow-up01"
+                            },
+                            11.0,
+                        )
+                        .text_color(theme.accent)
+                    }))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.sort_by_column(ci, cx)),
+                    ),
             );
         }
         header = header.child(div().w(px(ACTIONS_W)).flex_shrink_0());
@@ -2252,8 +3869,228 @@ impl JsonView {
             self.text_editor.read(cx).find_ranges(&self.query)
         };
         self.search_hits = ranges.len();
+        if ranges.is_empty() {
+            self.search_active = 0;
+        } else {
+            self.search_active = self.search_active.min(ranges.len() - 1);
+        }
         self.text_editor
             .update(cx, |editor, cx| editor.set_search(ranges, None, cx));
+    }
+
+    fn render_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let rows = menu.entries.iter().enumerate().map(|(i, entry)| {
+            let Some(cmd) = entry.cmd else {
+                return div()
+                    .h(px(1.0))
+                    .mx_2()
+                    .my_1()
+                    .bg(theme.border)
+                    .into_any_element();
+            };
+            let colour = if entry.danger { theme.danger } else { theme.fg };
+            div()
+                .id(("json-menu", i))
+                .h(px(MENU_ROW_H))
+                .px_3()
+                .flex()
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(colour)
+                .cursor(CursorStyle::PointingHand)
+                .hover(|s| s.bg(theme.hover))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.run_menu(cmd, window, cx);
+                }))
+                .child(entry.label)
+                .into_any_element()
+        });
+        let panel = div()
+            .w(px(MENU_W))
+            .py_1()
+            .flex()
+            .flex_col()
+            .rounded(px(8.0))
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_lg()
+            // The panel hides what is under it, so a press on a row is not
+            // also a press on the tree or table beneath.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .children(rows);
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(panel),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// A centred card over a dimmed backdrop, for the Sort and Transform dialogs.
+    fn dialog_frame(
+        &self,
+        theme: &Theme,
+        title: &str,
+        width: f32,
+        body: impl IntoElement,
+        footer: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("json-dialog-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000066))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_dialog(window, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(width))
+                    .max_h(px(640.0))
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(12.0))
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg)
+                            .child(title.to_string()),
+                    )
+                    .child(body)
+                    .child(footer),
+            )
+            .into_any_element()
+    }
+
+    fn render_dialog(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match self.dialog.as_ref()? {
+            Dialog::Sort(dialog) => Some(self.render_sort_dialog(dialog, theme, cx)),
+            Dialog::Transform(dialog) => Some(self.render_transform_dialog(dialog, theme, cx)),
+        }
+    }
+
+    fn render_sort_dialog(
+        &self,
+        dialog: &SortDialog,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = |text: &str| {
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.muted)
+                .child(text.to_string())
+        };
+        let mut body = div().flex().flex_col().gap_2();
+        if dialog.is_list {
+            let mut chips = div().flex().flex_row().flex_wrap().gap_1();
+            let mut options: Vec<(String, String)> =
+                vec![(String::new(), "(the items)".to_string())];
+            options.extend(dialog.fields.iter().map(|f| (f.clone(), f.clone())));
+            for (i, (property, shown)) in options.into_iter().enumerate() {
+                let active = dialog.property == property;
+                chips = chips.child(button(theme, ("sort-field", i), shown, active).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(Dialog::Sort(d)) = this.dialog.as_mut() {
+                            d.property = property.clone();
+                        }
+                        cx.notify();
+                    }),
+                ));
+            }
+            body = body.child(label("Sort the list by")).child(chips);
+        } else {
+            body = body.child(label("Sort the keys of this object"));
+        }
+        let mut direction = div().flex().flex_row().gap_1();
+        for (i, (descending, text)) in [(false, "Ascending"), (true, "Descending")]
+            .into_iter()
+            .enumerate()
+        {
+            direction = direction.child(
+                button(
+                    theme,
+                    ("sort-direction", i),
+                    text,
+                    dialog.descending == descending,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(Dialog::Sort(d)) = this.dialog.as_mut() {
+                        d.descending = descending;
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        body = body.child(direction);
+        if dialog.path.is_empty() {
+            body = body.child(label("Or sort the whole file at once")).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(
+                        button(theme, "sort-all-keys", "All keys A to Z", false).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.dialog = None;
+                                this.sort_all_keys(cx);
+                                window.focus(&this.focus);
+                            }),
+                        ),
+                    )
+                    .child(
+                        button(theme, "sort-all-lists", "All lists", false).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                this.dialog = None;
+                                this.sort_all_lists(cx);
+                                window.focus(&this.focus);
+                            },
+                        )),
+                    ),
+            );
+        }
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap_2()
+            .child(button(theme, "sort-cancel", "Cancel", false).on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.close_dialog(window, cx)),
+            ))
+            .child(button(theme, "sort-apply", "Sort", true).on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.apply_sort(window, cx)),
+            ));
+        self.dialog_frame(theme, "Sort", 460.0, body, footer, cx)
     }
 }
 
@@ -2284,6 +4121,17 @@ fn walk_rows(
         (None, Some(i)) => Some(i.to_string()),
         _ => None,
     };
+    let (colour, url, stamp, flag) = match value {
+        Value::String(s) if s.len() <= 2048 => (
+            colour_of(s),
+            is_url(s).then(|| s.trim().to_string()),
+            None,
+            false,
+        ),
+        Value::Number(n) => (None, None, timestamp_label(n), false),
+        Value::Bool(b) => (None, None, None, *b),
+        _ => (None, None, None, false),
+    };
     out.push(TreeRow {
         path: path.clone(),
         depth,
@@ -2293,6 +4141,10 @@ fn walk_rows(
         preview: preview_of(value),
         open,
         matched: self_hit,
+        flag,
+        colour,
+        stamp,
+        url,
     });
     if !open {
         return;
@@ -2394,10 +4246,6 @@ fn value_colour(kind: Kind, theme: &Theme) -> Rgba {
     }
 }
 
-fn column_index(columns: &[String], name: &str) -> usize {
-    columns.iter().position(|c| c == name).unwrap_or(0)
-}
-
 fn button(
     theme: &Theme,
     id: impl Into<ElementId>,
@@ -2413,7 +4261,7 @@ fn button(
         .px_2()
         .rounded(px(5.0))
         .border_1()
-        .border_color(theme.border)
+        .border_color(if active { theme.accent } else { theme.border })
         .bg(if active {
             theme.accent_soft
         } else {
@@ -2426,7 +4274,80 @@ fn button(
         .child(label.into())
 }
 
+/// A small label that appears under the pointer, for the icon-only buttons.
+struct Tip(SharedString, Theme);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.1;
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(5.0))
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_md()
+            .text_size(px(11.0))
+            .text_color(theme.fg)
+            .child(self.0.clone())
+    }
+}
+
+fn tip_view(text: &'static str, theme: Theme, cx: &mut App) -> gpui::AnyView {
+    cx.new(|_| Tip(text.into(), theme)).into()
+}
+
+/// A toolbar button that shows only an icon; `tip` names it on hover.
+fn tool_button(
+    theme: &Theme,
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    tip: &'static str,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(28.0))
+        .h(px(24.0))
+        .flex_shrink_0()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(if active { theme.accent } else { theme.border })
+        .bg(if active {
+            theme.accent_soft
+        } else {
+            theme.surface
+        })
+        .cursor(CursorStyle::PointingHand)
+        .hover(|s| s.bg(theme.hover))
+        .tooltip({
+            let theme = *theme;
+            move |_, cx| tip_view(tip, theme, cx)
+        })
+        .child(app_icon::icon(icon, 15.0).text_color(if active { theme.accent } else { theme.fg }))
+}
+
+/// The hover text for a row-level icon.
+fn icon_tip(icon: &str) -> &'static str {
+    match icon {
+        "plus-sign" => "Add",
+        "copy01" => "Duplicate",
+        "trash" => "Remove",
+        "pencil-edit01" => "Edit value",
+        "more-horizontal" => "More actions",
+        "external-link" => "Open link",
+        "arrow-up01" => "Previous match",
+        "arrow-down01" => "Next match",
+        _ => "",
+    }
+}
+
 fn icon_button(theme: &Theme, id: impl Into<ElementId>, icon: &'static str) -> Stateful<Div> {
+    let tip = icon_tip(icon);
     div()
         .id(id)
         .flex()
@@ -2437,6 +4358,10 @@ fn icon_button(theme: &Theme, id: impl Into<ElementId>, icon: &'static str) -> S
         .rounded(px(4.0))
         .cursor(CursorStyle::PointingHand)
         .hover(|s| s.bg(theme.hover))
+        .when(!tip.is_empty(), |el| {
+            let theme = *theme;
+            el.tooltip(move |_, cx| tip_view(tip, theme, cx))
+        })
         .child(app_icon::icon(icon, 13.0).text_color(theme.muted))
 }
 
@@ -2468,8 +4393,33 @@ impl Render for JsonView {
         };
         let banner = self.render_banner(&theme, cx);
         let toolbar = self.render_toolbar(&theme, cx);
+        let menu = self.render_menu(&theme, cx);
+        let dialog = self.render_dialog(&theme, cx);
         div()
+            .id("json-view")
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(|this, _: &editor::Cancel, window, cx| {
+                if this.menu.is_some() {
+                    this.menu = None;
+                    cx.notify();
+                } else if this.dialog.is_some() {
+                    this.close_dialog(window, cx);
+                } else if !this.selection.is_empty() {
+                    this.selection.clear();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &editor::Undo, _, cx| this.undo(cx)))
+            .on_action(cx.listener(|this, _: &editor::Redo, _, cx| this.redo(cx)))
+            .on_action(cx.listener(|this, _: &editor::Copy, _, cx| this.copy_selection(false, cx)))
+            .on_action(cx.listener(|this, _: &editor::Cut, _, cx| this.copy_selection(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &editor::Paste, window, cx| this.paste_clipboard(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &editor::SelectAll, _, cx| this.select_all(cx)))
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -2479,6 +4429,8 @@ impl Render for JsonView {
             .child(toolbar)
             .when_some(banner, |el, banner| el.child(banner))
             .child(body)
+            .children(menu)
+            .children(dialog)
     }
 }
 
@@ -2488,6 +4440,765 @@ impl Focusable for JsonView {
             Mode::Text => self.text_editor.read(cx).focus_handle(cx),
             Mode::Tree | Mode::Table => self.focus.clone(),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transform dialog
+// ---------------------------------------------------------------------------
+
+/// Longest preview shown in the Transform dialog, in lines.
+const PREVIEW_LINES: usize = 300;
+
+/// The "Transform" dialog: a query in one of three languages (or the
+/// Filter / Sort / Pick form that writes one), with a live preview.
+struct TransformDialog {
+    path: JsonPath,
+    language: Language,
+    query: Entity<Editor>,
+    filter_value: Entity<Editor>,
+    wizard: Wizard,
+    fields: Vec<String>,
+    /// The node being transformed, as it was when the dialog opened.
+    input: Value,
+    preview: String,
+    preview_error: bool,
+}
+
+impl JsonView {
+    fn open_transform_dialog(
+        &mut self,
+        path: JsonPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.doc.as_ref().and_then(|d| d.get(&path)).cloned() else {
+            self.notify_user("Fix the JSON syntax first, or use Repair", true);
+            cx.notify();
+            return;
+        };
+        self.menu = None;
+        self.edit = None;
+        let language = Language::JsonQuery;
+        let weak = cx.weak_entity();
+        let theme_name = self.theme_name.clone();
+
+        let query = cx.new(|cx| {
+            let mut editor = Editor::new(false, cx);
+            editor.theme_name = theme_name.clone();
+            editor
+        });
+        let w_change = weak.clone();
+        let w_cancel = weak.clone();
+        query.update(cx, |editor, cx| {
+            editor.set_text(language.default_query(), cx);
+            editor.on_change = Some(Box::new(move |_, cx| {
+                let _ = w_change.update(cx, |this, cx| this.run_transform(cx));
+            }));
+            editor.on_cancel = Some(Box::new(move |cx: &mut App| {
+                let w = w_cancel.clone();
+                cx.defer(move |cx| {
+                    let _ = w.update(cx, |this, cx| this.dismiss_dialog(cx));
+                });
+            }));
+        });
+
+        let filter_value = cx.new(|cx| {
+            Editor::new(true, cx)
+                .with_placeholder("Value to compare with")
+                .with_padding(6.0, 2.0)
+        });
+        let w_change = weak.clone();
+        let w_cancel = weak.clone();
+        filter_value.update(cx, |editor, _| {
+            editor.theme_name = theme_name.clone();
+            editor.on_change = Some(Box::new(move |_, cx| {
+                let _ = w_change.update(cx, |this, cx| this.wizard_changed(cx));
+            }));
+            editor.on_cancel = Some(Box::new(move |cx: &mut App| {
+                let w = w_cancel.clone();
+                cx.defer(move |cx| {
+                    let _ = w.update(cx, |this, cx| this.dismiss_dialog(cx));
+                });
+            }));
+        });
+
+        let fields = wizard_fields(&input);
+        self.edit_window = Some(window.window_handle());
+        self.dialog = Some(Dialog::Transform(Box::new(TransformDialog {
+            path,
+            language,
+            query: query.clone(),
+            filter_value,
+            wizard: Wizard::default(),
+            fields,
+            input,
+            preview: String::new(),
+            preview_error: false,
+        })));
+        let handle = query.read(cx).focus_handle(cx);
+        window.focus(&handle);
+        self.run_transform(cx);
+        cx.notify();
+    }
+
+    /// Closes the open dialog from a deferred Escape and gives focus back.
+    fn dismiss_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        if let Some(handle) = self.edit_window {
+            let focus = self.focus.clone();
+            let _ = handle.update(cx, |_, window, _| window.focus(&focus));
+        }
+        cx.notify();
+    }
+
+    /// Runs the dialog's query on its input and stores the preview.
+    fn run_transform(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Transform(dialog)) = self.dialog.as_ref() else {
+            return;
+        };
+        let text = dialog.query.read(cx).text().to_string();
+        let result = json_query::run(dialog.language, &text, &dialog.input);
+        let (preview, error) = match result {
+            Ok(value) => {
+                let pretty = value.to_pretty(&self.style.indent);
+                let mut lines: Vec<&str> = pretty.lines().take(PREVIEW_LINES + 1).collect();
+                if lines.len() > PREVIEW_LINES {
+                    lines.truncate(PREVIEW_LINES);
+                    lines.push("…");
+                }
+                (lines.join("\n"), false)
+            }
+            Err(message) => (message, true),
+        };
+        if let Some(Dialog::Transform(dialog)) = self.dialog.as_mut() {
+            dialog.preview = preview;
+            dialog.preview_error = error;
+        }
+        cx.notify();
+    }
+
+    /// The Filter / Sort / Pick form changed: rewrite the query from it.
+    fn wizard_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Transform(dialog)) = self.dialog.as_mut() else {
+            return;
+        };
+        let typed = dialog.filter_value.read(cx).text().to_string();
+        if let Some(filter) = dialog.wizard.filter.as_mut() {
+            filter.2 = typed;
+        }
+        let wizard = &dialog.wizard;
+        let empty = wizard.filter.is_none() && wizard.sort.is_none() && wizard.pick.is_empty();
+        let text = if empty {
+            dialog.language.default_query().to_string()
+        } else {
+            wizard_query(dialog.language, wizard)
+        };
+        let query = dialog.query.clone();
+        query.update(cx, |editor, cx| editor.set_text(&text, cx));
+        self.run_transform(cx);
+    }
+
+    fn set_transform_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        if let Some(Dialog::Transform(dialog)) = self.dialog.as_mut() {
+            dialog.language = language;
+        }
+        self.wizard_changed(cx);
+    }
+
+    fn apply_transform(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Transform(dialog)) = self.dialog.as_ref() else {
+            return;
+        };
+        let text = dialog.query.read(cx).text().to_string();
+        let result = json_query::run(dialog.language, &text, &dialog.input);
+        let path = dialog.path.clone();
+        match result {
+            Ok(value) => {
+                self.dialog = None;
+                if self.mutate(cx, |doc| doc.set(&path, value)).is_some() {
+                    self.notify_user("Transformed", false);
+                }
+                window.focus(&self.focus);
+            }
+            Err(message) => {
+                self.notify_user(message, true);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_transform_dialog(
+        &self,
+        dialog: &TransformDialog,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = |text: &str| {
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.muted)
+                .child(text.to_string())
+        };
+        let input_box = |child: AnyElement, height: f32| {
+            div()
+                .h(px(height))
+                .w_full()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.bg)
+                .overflow_hidden()
+                .child(child)
+        };
+
+        let mut languages = div().flex().flex_row().gap_1();
+        for (i, language) in Language::ALL.into_iter().enumerate() {
+            languages = languages.child(
+                button(
+                    theme,
+                    ("transform-language", i),
+                    language.label(),
+                    dialog.language == language,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_transform_language(language, cx)
+                })),
+            );
+        }
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(label("Language"))
+            .child(languages);
+
+        if !dialog.fields.is_empty() {
+            // Filter
+            let mut filter_fields = div().flex().flex_row().flex_wrap().gap_1();
+            let filter_now = dialog.wizard.filter.as_ref().map(|f| f.0.clone());
+            filter_fields = filter_fields.child(
+                button(theme, "wizard-filter-none", "(none)", filter_now.is_none()).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(Dialog::Transform(d)) = this.dialog.as_mut() {
+                            d.wizard.filter = None;
+                        }
+                        this.wizard_changed(cx);
+                    }),
+                ),
+            );
+            for (i, field) in dialog.fields.iter().enumerate() {
+                let active = filter_now.as_deref() == Some(field.as_str());
+                let field = field.clone();
+                filter_fields = filter_fields.child(
+                    button(theme, ("wizard-filter-field", i), field.clone(), active).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(Dialog::Transform(d)) = this.dialog.as_mut() {
+                                let (op, value) = match d.wizard.filter.as_ref() {
+                                    Some((_, op, value)) => (*op, value.clone()),
+                                    None => (FilterOp::Eq, String::new()),
+                                };
+                                d.wizard.filter = Some((field.clone(), op, value));
+                            }
+                            this.wizard_changed(cx);
+                        }),
+                    ),
+                );
+            }
+            body = body.child(label("Filter")).child(filter_fields);
+            if let Some((_, op_now, _)) = dialog.wizard.filter.as_ref() {
+                let mut ops = div().flex().flex_row().gap_1();
+                for (i, op) in FilterOp::ALL.into_iter().enumerate() {
+                    ops = ops.child(
+                        button(theme, ("wizard-filter-op", i), op.symbol(), *op_now == op)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(Dialog::Transform(d)) = this.dialog.as_mut() {
+                                    if let Some(filter) = d.wizard.filter.as_mut() {
+                                        filter.1 = op;
+                                    }
+                                }
+                                this.wizard_changed(cx);
+                            })),
+                    );
+                }
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(ops)
+                        .child(div().flex_1().child(input_box(
+                            dialog.filter_value.clone().into_any_element(),
+                            24.0,
+                        ))),
+                );
+            }
+
+            // Sort
+            let mut sort_fields = div().flex().flex_row().flex_wrap().gap_1();
+            let sort_now = dialog.wizard.sort.clone();
+            sort_fields = sort_fields.child(
+                button(theme, "wizard-sort-none", "(none)", sort_now.is_none()).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(Dialog::Transform(d)) = this.dialog.as_mut() {
+                            d.wizard.sort = None;
+                        }
+                        this.wizard_changed(cx);
+                    }),
+                ),
+            );
+            for (i, field) in dialog.fields.iter().enumerate() {
+                let active = sort_now.as_ref().is_some_and(|(f, _)| f == field);
+                let field = field.clone();
+                sort_fields = sort_fields.child(
+                    button(theme, ("wizard-sort-field", i), field.clone(), active).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(Dialog::Transform(d)) = this.dialog.as_mut() {
+                                let descending = d.wizard.sort.as_ref().is_some_and(|(_, d)| *d);
+                                d.wizard.sort = Some((field.clone(), descending));
+                            }
+                            this.wizard_changed(cx);
+                        }),
+                    ),
+                );
+            }
+            body = body.child(label("Sort")).child(sort_fields);
+            if let Some((_, descending)) = sort_now {
+                let mut direction = div().flex().flex_row().gap_1();
+                for (i, (desc, text)) in [(false, "Ascending"), (true, "Descending")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    direction = direction.child(
+                        button(theme, ("wizard-sort-dir", i), text, descending == desc).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(Dialog::Transform(d)) = this.dialog.as_mut() {
+                                    if let Some(sort) = d.wizard.sort.as_mut() {
+                                        sort.1 = desc;
+                                    }
+                                }
+                                this.wizard_changed(cx);
+                            }),
+                        ),
+                    );
+                }
+                body = body.child(direction);
+            }
+
+            // Pick
+            let mut pick_fields = div().flex().flex_row().flex_wrap().gap_1();
+            for (i, field) in dialog.fields.iter().enumerate() {
+                let active = dialog.wizard.pick.contains(field);
+                let field = field.clone();
+                pick_fields = pick_fields.child(
+                    button(theme, ("wizard-pick-field", i), field.clone(), active).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(Dialog::Transform(d)) = this.dialog.as_mut() {
+                                if let Some(at) = d.wizard.pick.iter().position(|f| *f == field) {
+                                    d.wizard.pick.remove(at);
+                                } else {
+                                    d.wizard.pick.push(field.clone());
+                                }
+                            }
+                            this.wizard_changed(cx);
+                        }),
+                    ),
+                );
+            }
+            body = body.child(label("Pick")).child(pick_fields);
+        }
+
+        body = body
+            .child(label("Query"))
+            .child(input_box(dialog.query.clone().into_any_element(), 84.0))
+            .child(label("Preview"));
+        let preview_colour = if dialog.preview_error {
+            theme.danger
+        } else {
+            theme.fg
+        };
+        let lines = dialog.preview.lines().map(|line| {
+            div().whitespace_nowrap().child(if line.is_empty() {
+                " ".to_string()
+            } else {
+                line.to_string()
+            })
+        });
+        body = body.child(
+            div()
+                .id("json-transform-preview")
+                .h(px(170.0))
+                .w_full()
+                .p_2()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.bg)
+                .overflow_y_scroll()
+                .font_family(mono_font())
+                .text_size(px(12.0))
+                .text_color(preview_colour)
+                .children(lines),
+        );
+
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap_2()
+            .child(button(theme, "transform-cancel", "Cancel", false).on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.close_dialog(window, cx)),
+            ))
+            .child(
+                button(theme, "transform-apply", "Transform", true)
+                    .when(dialog.preview_error, |b| b.opacity(0.5))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.apply_transform(window, cx)
+                    })),
+            );
+        let body = div()
+            .id("json-transform-body")
+            .flex()
+            .flex_col()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(body);
+        self.dialog_frame(theme, "Transform", 680.0, body, footer, cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripted input (debug builds)
+// ---------------------------------------------------------------------------
+
+/// `0/2/1` as a path, `root` (or an empty text) as the top level.
+#[cfg(debug_assertions)]
+fn script_path(text: &str) -> Option<JsonPath> {
+    let text = text.trim();
+    if text.is_empty() || text == "root" {
+        return Some(Vec::new());
+    }
+    text.split('/').map(|p| p.parse::<usize>().ok()).collect()
+}
+
+#[cfg(debug_assertions)]
+impl JsonView {
+    /// Key=value lines describing the view, for `state` in scripted runs.
+    pub fn state_summary(&self, cx: &App) -> String {
+        let join = |paths: &[JsonPath]| {
+            paths
+                .iter()
+                .map(|p| {
+                    if p.is_empty() {
+                        "root".to_string()
+                    } else {
+                        p.iter().map(usize::to_string).collect::<Vec<_>>().join("/")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        let editor = self.text_editor.read(cx);
+        let mut out = String::new();
+        out.push_str(&format!("json_mode={}\n", self.mode.id()));
+        out.push_str(&format!("json_valid={}\n", self.doc.is_some()));
+        out.push_str(&format!("json_selection={}\n", join(&self.selection)));
+        out.push_str(&format!(
+            "json_cursor={}\n",
+            self.cursor
+                .as_ref()
+                .map_or(String::new(), |c| join(std::slice::from_ref(c)))
+        ));
+        out.push_str(&format!(
+            "json_menu={}\n",
+            self.menu
+                .as_ref()
+                .map(|m| {
+                    m.entries
+                        .iter()
+                        .map(|e| if e.cmd.is_some() { e.label } else { "-" })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .unwrap_or_default()
+        ));
+        out.push_str(&format!(
+            "json_dialog={}\n",
+            match &self.dialog {
+                None => "none",
+                Some(Dialog::Sort(_)) => "sort",
+                Some(Dialog::Transform(_)) => "transform",
+            }
+        ));
+        if let Some(Dialog::Transform(d)) = &self.dialog {
+            out.push_str(&format!(
+                "json_preview={}\njson_preview_error={}\n",
+                d.preview.replace('\n', " "),
+                d.preview_error
+            ));
+        }
+        out.push_str(&format!(
+            "json_notice={}\n",
+            self.notice
+                .as_ref()
+                .map_or(String::new(), |(m, _)| m.clone())
+        ));
+        out.push_str(&format!("json_hits={}\n", self.search_hits));
+        out.push_str(&format!("json_active_hit={}\n", self.search_active));
+        out.push_str(&format!("json_tree_rows={}\n", self.tree_rows.len()));
+        out.push_str(&format!("json_table_rows={}\n", self.table_rows.len()));
+        out.push_str(&format!(
+            "json_table_cols={}\n",
+            self.table_cols
+                .iter()
+                .map(Column::label)
+                .collect::<Vec<_>>()
+                .join("|")
+        ));
+        out.push_str(&format!(
+            "json_table_sort={}\n",
+            self.table_sort
+                .as_ref()
+                .map_or(String::new(), |(p, d)| format!(
+                    "{}:{}",
+                    p.join("."),
+                    if *d { "desc" } else { "asc" }
+                ))
+        ));
+        out.push_str(&format!("json_can_undo={}\n", editor.can_undo()));
+        out.push_str(&format!("json_can_redo={}\n", editor.can_redo()));
+        out.push_str(&format!("json_editing={}\n", self.edit.is_some()));
+        out
+    }
+
+    /// One scripted command; see `src/test_script.rs` (`json <command>`).
+    pub fn test_command(&mut self, spec: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (word, rest) = spec.split_once(' ').unwrap_or((spec, ""));
+        let rest = rest.trim();
+        let modifiers = |shift: bool, cmd: bool| Modifiers {
+            shift,
+            platform: cmd && Os::current() == Os::Mac,
+            control: cmd && Os::current() != Os::Mac,
+            ..Modifiers::default()
+        };
+        // Row paths are re-derived each frame; make sure they exist before acting.
+        match self.mode {
+            Mode::Tree => self.refresh_tree(),
+            Mode::Table => self.refresh_table(),
+            Mode::Text => {}
+        }
+        match word {
+            "focus" => window.focus(&self.focus),
+            "select" | "select-add" | "select-range" => {
+                let Some(path) = script_path(rest) else {
+                    eprintln!("[script] json: bad path {rest:?}");
+                    return;
+                };
+                let m = match word {
+                    "select-add" => modifiers(false, true),
+                    "select-range" => modifiers(true, false),
+                    _ => modifiers(false, false),
+                };
+                self.click_node(path, &m, window, cx);
+            }
+            "expand-all" => self.expand_all(cx),
+            "collapse-all" => self.collapse_all(cx),
+            "undo" => self.undo(cx),
+            "redo" => self.redo(cx),
+            "copy" => self.copy_selection(false, cx),
+            "cut" => self.copy_selection(true, cx),
+            "paste" => self.paste_clipboard(window, cx),
+            "delete" => self.delete_selection(cx),
+            "duplicate" => self.duplicate_selection(cx),
+            "select-all" => self.select_all(cx),
+            "format" => self.format_doc(cx),
+            "compact" => self.compact_doc(cx),
+            "repair" => self.repair(cx),
+            "insert" => {
+                let kind = match rest {
+                    "object" => Kind::Object,
+                    "array" => Kind::Array,
+                    _ => Kind::Null,
+                };
+                self.insert_new(kind, window, cx);
+            }
+            "convert" => {
+                let to = match rest {
+                    "object" => ConvertTo::Object,
+                    "array" => ConvertTo::Array,
+                    _ => ConvertTo::Value,
+                };
+                if let Some(path) = self.cursor.clone() {
+                    self.convert_node(path, to, cx);
+                }
+            }
+            "extract" => {
+                if let Some(path) = self.cursor.clone() {
+                    self.extract_node(path, cx);
+                }
+            }
+            "toggle" => {
+                if let Some(path) = script_path(rest) {
+                    self.toggle_bool(path, cx);
+                }
+            }
+            "edit-value" | "edit-key" | "edit-cell" => {
+                let (target, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                let text = text.to_string();
+                match word {
+                    "edit-cell" => {
+                        // edit-cell <row> <a.b> <text...>
+                        let mut parts = rest.splitn(3, ' ');
+                        let row = parts.next().and_then(|r| r.parse::<usize>().ok());
+                        let column = parts.next().unwrap_or("");
+                        let text = parts.next().unwrap_or("").to_string();
+                        if let Some(row) = row {
+                            let column = Column {
+                                path: column.split('.').map(str::to_string).collect(),
+                            };
+                            self.begin_cell_edit(row, column, window, cx);
+                            self.finish_scripted_edit(&text, cx);
+                        }
+                    }
+                    _ => {
+                        let Some(path) = script_path(target) else {
+                            return;
+                        };
+                        if word == "edit-key" {
+                            self.begin_key_edit(path, window, cx);
+                        } else {
+                            self.begin_value_edit(path, window, cx);
+                        }
+                        self.finish_scripted_edit(&text, cx);
+                    }
+                }
+            }
+            "menu-open" => {
+                if let Some(path) = script_path(rest) {
+                    self.open_menu(path, gpui::point(px(120.0), px(120.0)), window, cx);
+                }
+            }
+            "menu" => {
+                // Runs the entry with this label from the menu of the cursor row.
+                let path = self.cursor.clone().unwrap_or_default();
+                let entries = self.menu_entries(&path);
+                match entries.iter().find(|e| e.cmd.is_some() && e.label == rest) {
+                    Some(entry) => {
+                        if let Some(cmd) = entry.cmd {
+                            self.run_menu(cmd, window, cx);
+                        }
+                    }
+                    None => eprintln!("[script] json: no menu entry {rest:?}"),
+                }
+            }
+            "drop" => {
+                // drop <from;from> <target> <before|into|after>
+                let mut parts = rest.split(' ');
+                let from: Option<Vec<JsonPath>> = parts
+                    .next()
+                    .unwrap_or("")
+                    .split(';')
+                    .map(script_path)
+                    .collect();
+                let target = parts.next().and_then(script_path);
+                let slot = match parts.next().unwrap_or("into") {
+                    "before" => DropSlot::Before,
+                    "after" => DropSlot::After,
+                    _ => DropSlot::Into,
+                };
+                if let (Some(paths), Some(target)) = (from, target) {
+                    let dragged = DragNodes {
+                        paths,
+                        label: String::new(),
+                    };
+                    self.drop_nodes(&dragged, target, slot, cx);
+                }
+            }
+            "sort" => {
+                // sort <path> <property|-> <asc|desc>
+                let mut parts = rest.split(' ');
+                let path = parts.next().and_then(script_path).unwrap_or_default();
+                let property = parts.next().unwrap_or("-");
+                let descending = parts.next() == Some("desc");
+                self.open_sort_dialog(path, cx);
+                if let Some(Dialog::Sort(d)) = self.dialog.as_mut() {
+                    d.property = if property == "-" {
+                        String::new()
+                    } else {
+                        property.to_string()
+                    };
+                    d.descending = descending;
+                }
+                self.apply_sort(window, cx);
+            }
+            "sort-dialog" => {
+                let path = script_path(rest).unwrap_or_default();
+                self.open_sort_dialog(path, cx);
+            }
+            "sort-all-keys" => self.sort_all_keys(cx),
+            "sort-all-lists" => self.sort_all_lists(cx),
+            "sort-column" => {
+                if let Ok(ix) = rest.parse::<usize>() {
+                    self.sort_by_column(ix, cx);
+                }
+            }
+            "transform" => {
+                // transform <path|root> <jsonquery|jmespath|jsonpath> <query...>
+                let mut parts = rest.splitn(3, ' ');
+                let path = parts.next().and_then(script_path).unwrap_or_default();
+                let language = parts
+                    .next()
+                    .and_then(Language::from_id)
+                    .unwrap_or(Language::JsonQuery);
+                let query = parts.next().unwrap_or("").to_string();
+                self.open_transform_dialog(path, window, cx);
+                if let Some(Dialog::Transform(d)) = self.dialog.as_mut() {
+                    d.language = language;
+                    let editor = d.query.clone();
+                    editor.update(cx, |e, cx| e.set_text(&query, cx));
+                }
+                self.run_transform(cx);
+            }
+            "transform-apply" => self.apply_transform(window, cx),
+            "dialog-close" => self.close_dialog(window, cx),
+            "search" => {
+                self.search_editor.update(cx, |e, cx| e.set_text(rest, cx));
+                self.query = rest.to_string();
+                self.search_dirty = true;
+                self.search_active = 0;
+                if self.mode == Mode::Text {
+                    self.sync_text_search(cx);
+                } else if self.mode == Mode::Tree {
+                    self.refresh_tree();
+                } else {
+                    self.refresh_table();
+                }
+            }
+            "next" => self.step_hit(true, cx),
+            "prev" => self.step_hit(false, cx),
+            "replace" => {
+                self.replace_editor.update(cx, |e, cx| e.set_text(rest, cx));
+                self.replace_current(cx);
+            }
+            "replace-all" => {
+                self.replace_editor.update(cx, |e, cx| e.set_text(rest, cx));
+                self.replace_all(cx);
+            }
+            "compare-text" => {}
+            _ => eprintln!("[script] json: unknown command {spec:?}"),
+        }
+        cx.notify();
+    }
+
+    /// Types `text` into the open inline editor and presses Enter.
+    fn finish_scripted_edit(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(input) = self.edit.as_ref().map(|e| e.input.clone()) else {
+            return;
+        };
+        input.update(cx, |editor, cx| editor.set_text(text, cx));
+        self.commit_edit(cx);
     }
 }
 

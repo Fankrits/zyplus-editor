@@ -154,6 +154,37 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/link01.svg",
         include_bytes!("../assets/icons/link01.svg"),
     ),
+    ("icons/undo.svg", include_bytes!("../assets/icons/undo.svg")),
+    ("icons/redo.svg", include_bytes!("../assets/icons/redo.svg")),
+    (
+        "icons/text-format.svg",
+        include_bytes!("../assets/icons/text-format.svg"),
+    ),
+    (
+        "icons/compact.svg",
+        include_bytes!("../assets/icons/compact.svg"),
+    ),
+    ("icons/sort.svg", include_bytes!("../assets/icons/sort.svg")),
+    (
+        "icons/transform.svg",
+        include_bytes!("../assets/icons/transform.svg"),
+    ),
+    (
+        "icons/expand-all.svg",
+        include_bytes!("../assets/icons/expand-all.svg"),
+    ),
+    (
+        "icons/collapse-all.svg",
+        include_bytes!("../assets/icons/collapse-all.svg"),
+    ),
+    (
+        "icons/replace.svg",
+        include_bytes!("../assets/icons/replace.svg"),
+    ),
+    (
+        "icons/repair.svg",
+        include_bytes!("../assets/icons/repair.svg"),
+    ),
     (
         "icons/list-tree.svg",
         include_bytes!("../assets/icons/list-tree.svg"),

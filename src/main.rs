@@ -36,6 +36,8 @@ mod export_pdf;
 mod fullscreen_view;
 mod highlight;
 mod history;
+mod json_ops;
+mod json_query;
 mod json_view;
 mod keymap;
 mod math;
@@ -7169,6 +7171,7 @@ fn main() {
         let os = platform::Os::current();
         cx.bind_keys(keymap::app_bindings(os));
         cx.bind_keys(keymap::editor_bindings(os));
+        cx.bind_keys(keymap::json_bindings());
         RichEditor::bind_keys(cx);
         editor::bind_nav_keys(cx);
 

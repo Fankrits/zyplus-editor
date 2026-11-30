@@ -35,6 +35,8 @@ use crate::theme::Theme;
 use crate::wrap_layout::{ShapeCache, WrappedText};
 
 pub const FONT_SIZE: f32 = 14.0;
+/// Text size of single-line input fields, matching the interface text around them.
+const INPUT_FONT_SIZE: f32 = 13.0;
 pub const LINE_HEIGHT: f32 = 22.0;
 pub const PAD_X: f32 = 20.0;
 pub const PAD_Y: f32 = 14.0;
@@ -517,6 +519,28 @@ impl Editor {
         cx.notify();
     }
 
+    /// Replaces the whole text as one undo step, keeping the history, without
+    /// calling `on_change` (the caller already knows the new text). For a view
+    /// that edits the text through another representation, such as the JSON
+    /// tree, so undo still walks back through those edits.
+    pub fn set_text_undoable(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.content == text {
+            return;
+        }
+        self.history
+            .record((self.content.clone(), self.selection.clone()));
+        self.last_edit = None;
+        self.content = text.to_string();
+        let end = self.selection.end.min(self.content.len());
+        let start = self.selection.start.min(end);
+        self.selection = floor_boundary(&self.content, start)..floor_boundary(&self.content, end);
+        self.marked = None;
+        self.at_row_end = false;
+        self.desired_x = None;
+        self.reindex();
+        cx.notify();
+    }
+
     fn cursor(&self) -> usize {
         if self.reversed {
             self.selection.start
@@ -808,13 +832,24 @@ impl Editor {
         }
     }
 
+    /// Where the first line starts. A single-line field centres its one row in the
+    /// field whatever its height, so the text and the placeholder sit in the middle;
+    /// a document editor starts below its top padding.
+    fn first_line_top(&self) -> f32 {
+        if self.single_line {
+            ((self.view_height - LINE_HEIGHT) / 2.0).max(0.0)
+        } else {
+            self.pad_y
+        }
+    }
+
     /// The visible lines, top to bottom, from the scroll position down to the
     /// bottom of the view. Also returns the bottom edge of the last one, and
     /// whether the document ended before the view was full.
     fn walk(&mut self, frame: &mut Frame) -> (Vec<VisibleLine>, f32, bool) {
         let mut lines = Vec::new();
         let mut line = self.scroll.line;
-        let mut top = self.pad_y - self.scroll.offset;
+        let mut top = self.first_line_top() - self.scroll.offset;
         loop {
             let start = self.line_starts[line];
             let para = self.paragraph(frame, line);
@@ -1215,23 +1250,49 @@ impl Editor {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.history.undo_len() == 0 {
-            return;
-        }
-        let current = (std::mem::take(&mut self.content), self.selection.clone());
-        if let Some((content, selection)) = self.history.undo(current) {
-            self.restore(content, selection, cx);
-        }
+        self.undo_step(cx);
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.history.redo_len() == 0 {
-            return;
+        self.redo_step(cx);
+    }
+
+    /// Steps back one undo step. False when there is nothing to undo.
+    pub fn undo_step(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.history.undo_len() == 0 {
+            return false;
         }
         let current = (std::mem::take(&mut self.content), self.selection.clone());
-        if let Some((content, selection)) = self.history.redo(current) {
-            self.restore(content, selection, cx);
+        match self.history.undo(current) {
+            Some((content, selection)) => {
+                self.restore(content, selection, cx);
+                true
+            }
+            None => false,
         }
+    }
+
+    /// Steps forward one redo step. False when there is nothing to redo.
+    pub fn redo_step(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.history.redo_len() == 0 {
+            return false;
+        }
+        let current = (std::mem::take(&mut self.content), self.selection.clone());
+        match self.history.redo(current) {
+            Some((content, selection)) => {
+                self.restore(content, selection, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.undo_len() > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.redo_len() > 0
     }
 
     fn restore(&mut self, content: String, selection: Range<usize>, cx: &mut Context<Self>) {
@@ -1475,6 +1536,15 @@ impl EntityInputHandler for Editor {
 }
 
 // ---- pure helpers ------------------------------------------------------
+
+/// The largest char boundary at or below `index` (and never past the end).
+fn floor_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
 
 /// Byte offset where each line of `content` starts, always beginning with 0.
 pub fn line_starts(content: &str) -> Vec<usize> {
@@ -1792,6 +1862,8 @@ impl Element for EditorElement {
         }
 
         if is_empty && !placeholder.is_empty() {
+            // Same row as the typed text, so the placeholder is where the text will appear.
+            let first_top = prepaint.lines.first().map_or(0.0, |line| line.top);
             let style = window.text_style();
             let font_size = style.font_size.to_pixels(window.rem_size());
             let text: SharedString = placeholder;
@@ -1810,7 +1882,7 @@ impl Element for EditorElement {
                 Bounds::new(
                     point(
                         prepaint.bounds.left() + px(prepaint.pad_x),
-                        prepaint.bounds.top(),
+                        prepaint.bounds.top() + px(first_top),
                     ),
                     prepaint.bounds.size,
                 )
@@ -1857,9 +1929,16 @@ impl Render for Editor {
             .size_full()
             .overflow_hidden()
             .when(self.single_line || !theme.glass, |el| el.bg(theme.bg))
-            .text_size(px(FONT_SIZE))
+            // Single-line fields are interface chrome (find, rename, search), so they
+            // use the same UI font and size as the labels around them, placeholder
+            // included. Only the document editors are monospaced.
+            .text_size(px(if self.single_line {
+                INPUT_FONT_SIZE
+            } else {
+                FONT_SIZE
+            }))
             .line_height(px(LINE_HEIGHT))
-            .font_family(mono_font())
+            .when(!self.single_line, |el| el.font_family(mono_font()))
             .text_color(theme.fg)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

@@ -36,6 +36,12 @@
 //! drop-rows <folder>|<slot|into>|<path>|...  drops sidebar rows on a folder at a slot among its entries (a move or a reorder)
 //! menu-run <label>          runs an item of the open context menu (disabled items do nothing)
 //! replace-all               runs the find bar's Replace All (same call as its button)
+//! json <command>            drives the active JSON view: select|select-add|select-range <path>, undo, redo,
+//!                           copy, cut, paste, delete, duplicate, insert value|object|array, convert
+//!                           object|array|value, extract, menu <label>, drop <from;from> <target> <slot>,
+//!                           sort <path> <property|-> <asc|desc>, transform <path> <language> <query>,
+//!                           search/next/prev/replace/replace-all, edit-value|edit-key <path> <text>, ...
+//!                           (paths are `0/2/1`, or `root`; `state` then reports `json_*` lines)
 //! menu <x> <y> actions      opens the tab bar's ⋯ menu at x, y
 //! menu <x> <y> tab <path>   opens a tab's right-click menu
 //! menu <x> <y> row <path>   opens a sidebar row's right-click menu
@@ -116,6 +122,8 @@ enum Cmd {
     Dialog(String),
     Update(String),
     ReplaceAll,
+    /// A command for the active JSON view (`json <command>`; see `JsonView::test_command`).
+    Json(String),
     /// Full-screen viewer commands (`open`, `wheel`, `scroll`, `drag`, `dblclick`).
     Fullscreen(String),
     Quit,
@@ -206,6 +214,7 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
             "dialog" => Cmd::Dialog(rest.trim().to_string()),
             "update" => Cmd::Update(rest.trim().to_string()),
             "replace-all" => Cmd::ReplaceAll,
+            "json" => Cmd::Json(rest.trim().to_string()),
             "fullscreen" => Cmd::Fullscreen(rest.trim().to_string()),
             "quit" => Cmd::Quit,
             other => return Err(format!("line {line_no}: unknown command {other:?}")),
@@ -401,6 +410,20 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
                 let spec = spec.clone();
                 let _ = handle.update(cx, |root, _, cx| root.test_fullscreen(&spec, cx));
             }
+        }
+        Cmd::Json(spec) => {
+            let spec = spec.clone();
+            let _ = cx.update_window(handle.into(), |view, window, cx| {
+                let json = view
+                    .downcast::<Zyplus>()
+                    .ok()
+                    .and_then(|root| root.read(cx).test_json());
+                if let Some(json) = json {
+                    json.update(cx, |view, cx| view.test_command(&spec, window, cx));
+                } else {
+                    eprintln!("[script] json: the active tab is not a JSON file");
+                }
+            });
         }
         Cmd::ReplaceAll => {
             let _ = handle.update(cx, |root, _, cx| root.replace_all(cx));
@@ -893,6 +916,13 @@ impl Zyplus {
         }
     }
 
+    pub(crate) fn test_json(&self) -> Option<Entity<crate::json_view::JsonView>> {
+        match &self.active_tab()?.view {
+            crate::TabView::Json(view) => Some(view.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn test_rich(&self) -> Option<Entity<RichEditor>> {
         let tab = self.active_tab()?;
         if tab.is_rich() {
@@ -951,6 +981,9 @@ impl Zyplus {
                 ));
                 out.push_str(&rich.state_summary());
             }
+        }
+        if let Some(crate::TabView::Json(view)) = tab.map(|t| &t.view) {
+            out.push_str(&view.read(cx).state_summary(cx));
         }
         out.push_str(&format!("find_open={}\n", self.find.is_some()));
         out.push_str(&format!(

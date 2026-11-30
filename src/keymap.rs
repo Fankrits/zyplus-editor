@@ -255,7 +255,18 @@ pub fn all_bindings(os: Os) -> Vec<KeyBinding> {
     out.extend(editor_bindings(os));
     out.extend(rich_bindings(os));
     out.extend(editor_nav_bindings(os));
+    out.extend(json_bindings());
     out
+}
+
+/// The JSON tree and table: Escape closes their menu or dialog (the view
+/// handles `editor::Cancel`; inside an inline input the editor's own binding wins).
+pub fn json_bindings() -> Vec<KeyBinding> {
+    vec![KeyBinding::new(
+        "escape",
+        editor::Cancel,
+        Some(crate::json_view::KEY_CONTEXT),
+    )]
 }
 
 /// One group of the Settings → Shortcuts sheet: `(group_title, &[(label, keycaps)])`.
@@ -557,6 +568,7 @@ mod tests {
             ("cmd-right", Some("RichEditor"), "editor::End"),
             ("shift-cmd-left", Some("RichEditor"), "editor::SelectHome"),
             ("shift-cmd-right", Some("RichEditor"), "editor::SelectEnd"),
+            ("escape", Some("JsonView"), "editor::Cancel"),
         ]
         .into_iter()
         .map(|(k, c, a)| golden_entry(k, c, a))
