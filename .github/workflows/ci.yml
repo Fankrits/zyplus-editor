@@ -49,6 +49,7 @@ jobs:
           python3 -m unittest discover -s scripts/release
           cargo test --manifest-path scripts/release/signer/Cargo.toml --target-dir target/release-signer
           bash -n scripts/release/verify-linux-packages.sh scripts/release/verify-macos-bundle.sh scripts/release/smoke-app.sh
+          command -v shellcheck >/dev/null || brew install shellcheck
           shellcheck scripts/release/verify-linux-packages.sh scripts/release/verify-macos-bundle.sh scripts/release/smoke-app.sh
 
       - name: Release build
