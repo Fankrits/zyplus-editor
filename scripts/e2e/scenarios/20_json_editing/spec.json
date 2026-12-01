@@ -31,7 +31,7 @@
     {
       "type": "file_contains",
       "path": "{out}/s02_undo_toggle.json",
-      "substr": "\"label\": \"three\",\n      \"ok\": true"
+      "substr": "{\"id\": 3, \"label\": \"three\", \"ok\": true}"
     },
     {
       "type": "state_equals",
@@ -60,7 +60,7 @@
     {
       "type": "file_contains",
       "path": "{out}/s04_undo_delete.json",
-      "substr": "\"tags\": [\n    \"a\",\n    \"b\",\n    \"c\"\n  ]"
+      "substr": "\"tags\": [\"a\", \"b\", \"c\"]"
     },
     {
       "type": "file_contains",

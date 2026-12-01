@@ -48,12 +48,13 @@ step(["json focus", "json expand-all"], "s00_open",
      state={"json_mode": "tree", "json_valid": "true", "json_can_undo": "false"})
 step(["json toggle 2/0/2"], "s01_toggle_bool",
      substr='"label": "three",\n      "ok": false', state={"json_can_undo": "true"})
-step(["json undo"], "s02_undo_toggle", substr='"label": "three",\n      "ok": true',
+# Undo returns to the file exactly as it was opened (not re-formatted).
+step(["json undo"], "s02_undo_toggle", substr='{"id": 3, "label": "three", "ok": true}',
      state={"json_can_redo": "true"})
 step(["json select 1/0", "json delete"], "s03_delete_item",
      substr='"tags": [\n    "b",\n    "c"\n  ]', absent='"a"',
      state={"json_selection": ""})
-step(["json undo"], "s04_undo_delete", substr='"tags": [\n    "a",\n    "b",\n    "c"\n  ]')
+step(["json undo"], "s04_undo_delete", substr='"tags": ["a", "b", "c"]')
 step(["json redo"], "s05_redo_delete", substr='"tags": [\n    "b",\n    "c"\n  ]', absent='"a"')
 step(["json select 0", "json copy", "json select 1", "json paste"], "s06_paste_into_list",
      substr='"c",\n    "Zyplus"\n  ]')
