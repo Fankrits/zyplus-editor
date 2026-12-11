@@ -46,6 +46,7 @@ use crate::editor::{self, mono_font, Scroll};
 use crate::highlight::{self, TokenKind};
 use crate::history::History;
 use crate::rich_blocks::{self, Action, Button, Hover, Widget, WidgetKind};
+use crate::rich_fold::{FoldLayout, FoldState};
 use crate::rich_model::{
     self, Block, BlockKind, CalloutKind, DisplayLine, InlineKind, InlineStyle, Line, LineKind,
     Model,
@@ -81,6 +82,10 @@ actions!(
         TableMoveRowDown,
         TableMoveColLeft,
         TableMoveColRight,
+        Fold,
+        Unfold,
+        FoldAll,
+        UnfoldAll,
     ]
 );
 
@@ -747,6 +752,8 @@ struct Prepaint {
     quads: Quads,
     theme: Theme,
     metrics: Metrics,
+    hover_row: Option<usize>,
+    folded: Vec<usize>,
 }
 
 // ---------------------------------------------------------------- the entity
@@ -793,6 +800,12 @@ pub struct RichEditor {
     pub(crate) layout: LayoutState,
     /// Widget state: file path, chart switch, hover, last copy.
     pub(crate) widgets: rich_blocks::BlockState,
+    /// View-local folded heading / list-item offsets and derived line visibility.
+    folds: FoldState,
+    fold_layout: FoldLayout,
+    fold_epoch: u64,
+    /// Row line index currently under the mouse pointer (for hover chevrons).
+    hover_row: Option<usize>,
     /// Called with the whole source after every edit.
     pub on_change: Option<Box<dyn Fn(&str, &mut App)>>,
     pub on_cancel: Option<Box<dyn Fn(&mut App)>>,
@@ -835,6 +848,10 @@ impl RichEditor {
             zoom: ZOOM_DEFAULT,
             layout: LayoutState::default(),
             widgets: rich_blocks::BlockState::default(),
+            folds: FoldState::default(),
+            fold_layout: FoldLayout::default(),
+            fold_epoch: 0,
+            hover_row: None,
             on_change: None,
             on_cancel: None,
             on_fullscreen: None,
@@ -860,8 +877,14 @@ impl RichEditor {
     /// Facts for the debug script's `state` dump, one `key=value` per line.
     pub fn state_summary(&self) -> String {
         let cursor = self.cursor();
+        let folded: Vec<String> = self
+            .fold_layout
+            .folded_lines()
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
         format!(
-            "selection={}..{}\ncursor={}\nlen={}\nlines={}\nscroll_line={}\nscroll_offset={:.1}\nundo={}\nredo={}\n",
+            "selection={}..{}\ncursor={}\nlen={}\nlines={}\nscroll_line={}\nscroll_offset={:.1}\nundo={}\nredo={}\nfolded={}\n",
             self.selection.start,
             self.selection.end,
             cursor,
@@ -871,6 +894,7 @@ impl RichEditor {
             self.scroll.offset,
             self.history.undo_len(),
             self.history.redo_len(),
+            folded.join(","),
         )
     }
 
@@ -974,6 +998,7 @@ impl RichEditor {
         self.at_row_end = false;
         self.desired_x = None;
         self.history.clear();
+        self.folds.clear();
         self.scroll = Scroll::default();
         self.scroll_px = 0.0;
         self.follow_caret = false;
@@ -1024,6 +1049,7 @@ impl RichEditor {
     pub fn select(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let start = range.start.min(self.content.len());
         let end = range.end.min(self.content.len());
+        self.unfold_for_selection(&(start..end));
         self.selection = start..end;
         self.reversed = false;
         self.at_row_end = false;
@@ -1091,6 +1117,14 @@ impl RichEditor {
             return;
         }
         self.push_undo(typing);
+        self.folds.remap_through_edit(
+            &self.model,
+            &self.blocks,
+            &self.block_of,
+            &self.content,
+            edit.range.clone(),
+            edit.insert.len(),
+        );
         self.content = next;
         let len = self.content.len();
         self.selection = edit.selection.start.min(len)..edit.selection.end.min(len);
@@ -1099,6 +1133,7 @@ impl RichEditor {
         self.at_row_end = false;
         self.desired_x = None;
         self.reparse();
+        self.unfold_for_selection(&self.selection.clone());
         timing::record("edit", started);
         self.overlay_after_edit(&edit, typing);
         self.follow_caret = true;
@@ -1206,7 +1241,9 @@ impl RichEditor {
             }
         }
         self.model = model;
-        self.layout.heights.clear();
+        self.folds
+            .retain_valid(&self.model, &self.blocks, &self.block_of, &self.content);
+        self.refresh_fold_layout();
         let len = self.content.len();
         self.selection = self.selection.start.min(len)..self.selection.end.min(len);
     }
@@ -1269,6 +1306,7 @@ impl RichEditor {
         self.last_edit = None;
         self.typing_run = false;
         self.reparse();
+        self.unfold_for_selection(&self.selection.clone());
         self.follow_caret = true;
         self.notify_changed(cx);
         cx.notify();
@@ -1359,6 +1397,7 @@ impl RichEditor {
                 self.selection = self.selection.end..self.selection.start;
             }
         } else {
+            self.unfold_for_selection(&(offset..offset));
             self.selection = offset..offset;
             self.reversed = false;
         }
@@ -1373,6 +1412,7 @@ impl RichEditor {
 
     fn set_selection(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let range = self.leave_table(range, cx);
+        self.unfold_for_selection(&range);
         self.typing_run = false;
         self.selection = range;
         self.reversed = false;
@@ -1768,6 +1808,36 @@ impl RichEditor {
                 buttons.push(copy);
             }
         }
+        if self.fold_layout.fold_range(i).is_some() {
+            let folded = self.fold_layout.is_folded(i);
+            let chevron_size = 18.0;
+            let gx = (f.col_left - chevron_size - 4.0).max(2.0);
+            let gy = text_top + (plan.lh - chevron_size) / 2.0;
+            let hover = self.widgets.hover;
+            let chevron = {
+                let mut ctx = self.block_ctx(f, hover);
+                rich_blocks::fold_button(&mut ctx, i, gx, gy, chevron_size, folded)
+            };
+            buttons.push(chevron);
+            if folded {
+                let count = self.fold_layout.hidden_count(i);
+                let hint = if count == 1 {
+                    "…  1 line".to_string()
+                } else {
+                    format!("…  {count} lines")
+                };
+                let p = self.shape_mark(f, &hint, LABEL_SIZE, LABEL_LH, Role::Muted);
+                let (last_r, end_x) = para.caret_row_x(para.len(), false);
+                let mx =
+                    (text_x + end_x + 8.0).min((f.col_left + f.col_w - text_width(&p)).max(text_x));
+                let my = text_top + last_r as f32 * plan.lh + (plan.lh - LABEL_LH) / 2.0;
+                marks.push(Mark {
+                    para: p,
+                    x: mx,
+                    y: my,
+                });
+            }
+        }
 
         Row {
             index: i,
@@ -1955,6 +2025,12 @@ impl RichEditor {
 
     /// Height of line `line` in px, from the cache or by building its row.
     fn line_height_px(&mut self, f: &mut Frame, line: usize) -> f32 {
+        if self.fold_layout.is_hidden(line) {
+            if let Some(slot) = self.layout.heights.get_mut(line) {
+                *slot = Some(0.0);
+            }
+            return 0.0;
+        }
         if let Some(Some(height)) = self.layout.heights.get(line) {
             return *height;
         }
@@ -2013,6 +2089,16 @@ impl RichEditor {
         let mut i = self.scroll.line;
         let mut top = f.metrics.top_pad() - self.scroll.offset;
         loop {
+            if self.fold_layout.is_hidden(i) {
+                if let Some(slot) = self.layout.heights.get_mut(i) {
+                    *slot = Some(0.0);
+                }
+                if i + 1 >= self.model.lines.len() {
+                    return (rows, top, true);
+                }
+                i += 1;
+                continue;
+            }
             let row = self.build_row(f, i, top);
             if let Some(slot) = self.layout.heights.get_mut(i) {
                 *slot = Some(row.height);
@@ -2035,7 +2121,8 @@ impl RichEditor {
         self.view_height = height;
         self.view_width = width;
         let mut f = self.frame(window, width);
-        let key = layout_key(f.col_w, f.body.family.as_ref(), f.metrics.scale);
+        let key = layout_key(f.col_w, f.body.family.as_ref(), f.metrics.scale)
+            .wrapping_add(self.fold_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         if self.layout.key != key {
             self.layout.key = key;
             self.layout.heights.clear();
@@ -2050,6 +2137,14 @@ impl RichEditor {
                 offset: 0.0,
             };
         }
+        if self.fold_layout.is_hidden(self.scroll.line) {
+            self.scroll = Scroll {
+                line: self
+                    .fold_layout
+                    .nearest_visible_at_or_before(self.scroll.line),
+                offset: 0.0,
+            };
+        }
         if std::mem::take(&mut self.follow_caret) {
             self.follow_caret_now(&mut f);
         }
@@ -2058,6 +2153,14 @@ impl RichEditor {
             self.scroll_down(&mut f, delta);
         } else if delta < 0.0 {
             self.scroll_up(&mut f, -delta);
+        }
+        if self.fold_layout.is_hidden(self.scroll.line) {
+            self.scroll = Scroll {
+                line: self
+                    .fold_layout
+                    .nearest_visible_at_or_before(self.scroll.line),
+                offset: 0.0,
+            };
         }
         let top_height = self.line_height_px(&mut f, self.scroll.line);
         self.scroll.offset = self.scroll.offset.clamp(0.0, top_height);
@@ -2346,10 +2449,8 @@ impl RichEditor {
                 let (i2, end) = row.para.index_at_row(r - 1, x - row.text_x);
                 return Some((self.source_of(&row, i2), end));
             }
-            if line == 0 {
-                return None;
-            }
-            let prev = self.build_row(&mut f, line - 1, 0.0);
+            let prev_line = self.fold_layout.prev_visible(line)?;
+            let prev = self.build_row(&mut f, prev_line, 0.0);
             if let Some(w) = &prev.widget {
                 if let rich_blocks::Body::Table(tb) = &w.body {
                     let last_r = tb.cells.len().saturating_sub(1);
@@ -2374,10 +2475,8 @@ impl RichEditor {
                 let (i2, end) = row.para.index_at_row(r + 1, x - row.text_x);
                 return Some((self.source_of(&row, i2), end));
             }
-            if line + 1 >= self.model.lines.len() {
-                return None;
-            }
-            let next = self.build_row(&mut f, line + 1, 0.0);
+            let next_line = self.fold_layout.next_visible(line)?;
+            let next = self.build_row(&mut f, next_line, 0.0);
             if let Some(w) = &next.widget {
                 if let rich_blocks::Body::Table(tb) = &w.body {
                     let cols = tb.col_edges.len().saturating_sub(1);
@@ -2450,13 +2549,14 @@ impl RichEditor {
                             return;
                         }
                         crate::rich_table::NavAction::LeaveBefore(target_line) => {
-                            let target = self.model.lines[target_line].range.end;
+                            let target = self.table_leave_before_offset(target_line);
                             self.place(target, false, false, false, cx);
                             return;
                         }
                         crate::rich_table::NavAction::LeaveAfter(target_line) => {
-                            let target = self.model.lines[target_line].range.start;
-                            self.place(target, false, false, false, cx);
+                            if let Some(target) = self.table_leave_after_offset(target_line) {
+                                self.place(target, false, false, false, cx);
+                            }
                             return;
                         }
                         crate::rich_table::NavAction::InsertLineBefore(at) => {
@@ -2488,7 +2588,10 @@ impl RichEditor {
             }
         }
         let target = self.vertical_target(window, delta);
-        if delta > 0 && !extend {
+        if delta > 0
+            && !extend
+            && self.fold_layout.last_visible() == self.model.lines.len().saturating_sub(1)
+        {
             // Down onto a closing fence or rule that ends the document: give
             // it a line after, and move there.
             if let Some(edit) = rich_ops::ensure_trailing_line(&self.content) {
@@ -2619,8 +2722,9 @@ impl RichEditor {
                 crate::rich_table::nav_escape(&self.content, lines, self.model.lines.len());
             match action {
                 crate::rich_table::NavAction::LeaveAfter(target_line) => {
-                    let target = self.model.lines[target_line].range.start;
-                    self.place(target, false, false, false, cx);
+                    if let Some(target) = self.table_leave_after_offset(target_line) {
+                        self.place(target, false, false, false, cx);
+                    }
                     return;
                 }
                 crate::rich_table::NavAction::InsertLineAfter(at) => {
@@ -2694,7 +2798,7 @@ impl RichEditor {
                             return;
                         }
                         crate::rich_table::NavAction::LeaveBefore(target_line) => {
-                            let target = self.model.lines[target_line].range.end;
+                            let target = self.table_leave_before_offset(target_line);
                             self.place(target, false, false, false, cx);
                             return;
                         }
@@ -2716,7 +2820,9 @@ impl RichEditor {
             }
             let prev = self.prev_boundary(self.cursor());
             let target = clamp_out_of_marker(&self.model, prev, false);
-            self.place(target, false, false, false, cx);
+            if let Some(target) = self.skip_hidden_backward(target) {
+                self.place(target, false, false, false, cx);
+            }
         } else {
             let start = self.selection.start;
             self.place(start, false, false, false, cx);
@@ -2746,8 +2852,9 @@ impl RichEditor {
                             return;
                         }
                         crate::rich_table::NavAction::LeaveAfter(target_line) => {
-                            let target = self.model.lines[target_line].range.start;
-                            self.place(target, false, false, false, cx);
+                            if let Some(target) = self.table_leave_after_offset(target_line) {
+                                self.place(target, false, false, false, cx);
+                            }
                             return;
                         }
                         crate::rich_table::NavAction::InsertLineAfter(at) => {
@@ -2768,7 +2875,9 @@ impl RichEditor {
             }
             let next = self.next_boundary(self.cursor());
             let target = clamp_out_of_marker(&self.model, next, true);
-            self.place(target, false, false, false, cx);
+            if let Some(target) = self.skip_hidden_forward(target) {
+                self.place(target, false, false, false, cx);
+            }
         } else {
             let end = self.selection.end;
             self.place(end, false, false, false, cx);
@@ -2800,7 +2909,9 @@ impl RichEditor {
         }
         let prev = self.prev_boundary(self.cursor());
         let target = clamp_out_of_marker(&self.model, prev, false);
-        self.place(target, false, true, false, cx);
+        if let Some(target) = self.skip_hidden_backward(target) {
+            self.place(target, false, true, false, cx);
+        }
     }
 
     fn act_select_right(
@@ -2832,19 +2943,25 @@ impl RichEditor {
         }
         let next = self.next_boundary(self.cursor());
         let target = clamp_out_of_marker(&self.model, next, true);
-        self.place(target, false, true, false, cx);
+        if let Some(target) = self.skip_hidden_forward(target) {
+            self.place(target, false, true, false, cx);
+        }
     }
 
     fn word_left(&mut self, cx: &mut Context<Self>) {
         let target = editor::prev_word(&self.content, self.cursor());
         let target = clamp_out_of_marker(&self.model, target, false);
-        self.place(target, false, false, false, cx);
+        if let Some(target) = self.skip_hidden_backward(target) {
+            self.place(target, false, false, false, cx);
+        }
     }
 
     fn word_right(&mut self, cx: &mut Context<Self>) {
         let target = editor::next_word(&self.content, self.cursor());
         let target = clamp_out_of_marker(&self.model, target, true);
-        self.place(target, false, false, false, cx);
+        if let Some(target) = self.skip_hidden_forward(target) {
+            self.place(target, false, false, false, cx);
+        }
     }
 
     fn act_word_left(&mut self, _: &editor::WordLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -2919,7 +3036,9 @@ impl RichEditor {
     ) {
         let target = editor::prev_word(&self.content, self.cursor());
         let target = clamp_out_of_marker(&self.model, target, false);
-        self.place(target, false, true, false, cx);
+        if let Some(target) = self.skip_hidden_backward(target) {
+            self.place(target, false, true, false, cx);
+        }
     }
 
     fn act_select_word_right(
@@ -2930,7 +3049,9 @@ impl RichEditor {
     ) {
         let target = editor::next_word(&self.content, self.cursor());
         let target = clamp_out_of_marker(&self.model, target, true);
-        self.place(target, false, true, false, cx);
+        if let Some(target) = self.skip_hidden_forward(target) {
+            self.place(target, false, true, false, cx);
+        }
     }
 
     fn act_up(&mut self, _: &editor::Up, window: &mut Window, cx: &mut Context<Self>) {
@@ -2991,12 +3112,18 @@ impl RichEditor {
     }
 
     fn act_doc_end(&mut self, _: &editor::DocEnd, _: &mut Window, cx: &mut Context<Self>) {
-        // A closing fence, rule or table at the end gets a line after it, so
-        // the caret never lands on the block's last line.
-        if let Some(edit) = rich_ops::ensure_trailing_line(&self.content) {
-            self.apply_edit(edit, cx);
+        let last_vis = self.fold_layout.last_visible();
+        if last_vis == self.model.lines.len().saturating_sub(1) {
+            // A closing fence, rule or table at the end gets a line after it, so
+            // the caret never lands on the block's last line.
+            if let Some(edit) = rich_ops::ensure_trailing_line(&self.content) {
+                self.apply_edit(edit, cx);
+            }
+            self.place(self.content.len(), false, false, false, cx);
+        } else {
+            let end = self.model.lines[last_vis].range.end;
+            self.place(end, false, false, false, cx);
         }
-        self.place(self.content.len(), false, false, false, cx);
     }
 
     fn act_select_doc_start(
@@ -3161,6 +3288,227 @@ impl RichEditor {
         self.toggle_quote(cx);
     }
 
+    fn act_fold(&mut self, _: &Fold, _: &mut Window, cx: &mut Context<Self>) {
+        self.fold_at_caret(cx);
+    }
+
+    fn act_unfold(&mut self, _: &Unfold, _: &mut Window, cx: &mut Context<Self>) {
+        self.unfold_at_caret(cx);
+    }
+
+    fn act_fold_all(&mut self, _: &FoldAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.fold_all(cx);
+    }
+
+    fn act_unfold_all(&mut self, _: &UnfoldAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.unfold_all(cx);
+    }
+
+    // ---- folding ----------------------------------------------------------
+
+    fn refresh_fold_layout(&mut self) {
+        self.fold_layout = FoldLayout::compute(
+            &self.model,
+            &self.blocks,
+            &self.block_of,
+            &self.content,
+            &self.folds,
+        );
+        self.fold_epoch = self.fold_epoch.wrapping_add(1);
+        self.layout.heights.clear();
+    }
+
+    fn fold_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(range) = self.fold_layout.fold_range(line) else {
+            return;
+        };
+        let start_byte = self.model.lines[line].range.start;
+        if !self.folds.insert_offset(start_byte) {
+            return;
+        }
+        self.refresh_fold_layout();
+        let caret_line = self.line_of(self.cursor());
+        if range.contains(&caret_line)
+            || !self
+                .fold_layout
+                .folds_covering_selection(&self.model, &self.selection)
+                .is_empty()
+        {
+            let end = self.model.lines[line].range.end;
+            self.selection = end..end;
+            self.reversed = false;
+            self.at_row_end = false;
+            self.desired_x = None;
+            self.follow_caret = true;
+        }
+        cx.notify();
+    }
+
+    fn unfold_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(l) = self.model.lines.get(line) else {
+            return;
+        };
+        if self.folds.remove_offset(l.range.start) {
+            self.refresh_fold_layout();
+            cx.notify();
+        }
+    }
+
+    fn toggle_fold_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        if self.fold_layout.is_folded(line) {
+            self.unfold_line(line, cx);
+        } else {
+            self.fold_line(line, cx);
+        }
+    }
+
+    pub fn fold_at_caret(&mut self, cx: &mut Context<Self>) {
+        let caret_line = self.line_of(self.cursor());
+        if let Some(target) = self.fold_layout.fold_target_at(caret_line) {
+            self.fold_line(target, cx);
+        }
+    }
+
+    pub fn unfold_at_caret(&mut self, cx: &mut Context<Self>) {
+        let caret_line = self.line_of(self.cursor());
+        let targets = self.fold_layout.unfold_targets_at(caret_line);
+        let mut changed = false;
+        for h in targets {
+            if let Some(l) = self.model.lines.get(h) {
+                changed |= self.folds.remove_offset(l.range.start);
+            }
+        }
+        if changed {
+            self.refresh_fold_layout();
+            cx.notify();
+        }
+    }
+
+    pub fn fold_all(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for h in self.fold_layout.foldable_lines() {
+            changed |= self.folds.insert_offset(self.model.lines[h].range.start);
+        }
+        if !changed {
+            return;
+        }
+        self.refresh_fold_layout();
+        if !self
+            .fold_layout
+            .folds_covering_selection(&self.model, &self.selection)
+            .is_empty()
+        {
+            let vis = self
+                .fold_layout
+                .nearest_visible_at_or_before(self.line_of(self.cursor()));
+            let end = self.model.lines[vis].range.end;
+            self.selection = end..end;
+            self.reversed = false;
+            self.at_row_end = false;
+            self.desired_x = None;
+            self.follow_caret = true;
+        }
+        cx.notify();
+    }
+
+    pub fn unfold_all(&mut self, cx: &mut Context<Self>) {
+        if !self.folds.is_empty() {
+            self.folds.clear();
+            self.refresh_fold_layout();
+            cx.notify();
+        }
+    }
+
+    fn unfold_for_selection(&mut self, range: &Range<usize>) -> bool {
+        let hits = self
+            .fold_layout
+            .folds_covering_selection(&self.model, range);
+        if hits.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for h in hits {
+            if let Some(l) = self.model.lines.get(h) {
+                changed |= self.folds.remove_offset(l.range.start);
+            }
+        }
+        if changed {
+            self.refresh_fold_layout();
+        }
+        changed
+    }
+
+    fn skip_hidden_backward(&self, offset: usize) -> Option<usize> {
+        let line = self.line_of(offset);
+        if !self.fold_layout.is_hidden(line) {
+            return Some(offset);
+        }
+        let vis = self.fold_layout.prev_visible(line)?;
+        Some(self.model.lines[vis].range.end)
+    }
+
+    fn skip_hidden_forward(&self, offset: usize) -> Option<usize> {
+        let line = self.line_of(offset);
+        if !self.fold_layout.is_hidden(line) {
+            return Some(offset);
+        }
+        let vis = self.fold_layout.next_visible(line)?;
+        Some(clamp_out_of_marker(
+            &self.model,
+            self.model.lines[vis].range.start,
+            true,
+        ))
+    }
+
+    fn table_leave_before_offset(&self, target_line: usize) -> usize {
+        let vis = self.fold_layout.nearest_visible_at_or_before(target_line);
+        self.model.lines[vis].range.end
+    }
+
+    fn table_leave_after_offset(&self, target_line: usize) -> Option<usize> {
+        if self.fold_layout.is_hidden(target_line) {
+            let vis = self.fold_layout.next_visible(target_line)?;
+            Some(self.model.lines[vis].range.start)
+        } else {
+            Some(self.model.lines[target_line].range.start)
+        }
+    }
+
+    fn hover_row_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let (_, y) = self.local(position)?;
+        self.last_rows
+            .iter()
+            .find(|row| {
+                !row.widget_part && row.height > 0.0 && y >= row.top && y < row.top + row.height
+            })
+            .map(|row| row.index)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_fold_action(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        if name == "fold-all" {
+            self.fold_all(cx);
+            return true;
+        }
+        if name == "unfold-all" {
+            self.unfold_all(cx);
+            return true;
+        }
+        if let Some(arg) = name.strip_prefix("fold ") {
+            if let Ok(line) = arg.trim().parse::<usize>() {
+                self.fold_line(line, cx);
+                return true;
+            }
+        }
+        if let Some(arg) = name.strip_prefix("unfold ") {
+            if let Ok(line) = arg.trim().parse::<usize>() {
+                self.unfold_line(line, cx);
+                return true;
+            }
+        }
+        false
+    }
+
     // ---- mouse and wheel --------------------------------------------------
 
     /// Element-local point of a window-space position.
@@ -3281,6 +3629,9 @@ impl RichEditor {
                 let table = rich_blocks::parse_table(&self.content, &self.model.lines[range]);
                 let edit = rich_blocks::table_op_edit(&self.content, &table, op);
                 self.run(edit, cx);
+            }
+            Action::ToggleFold(line) => {
+                self.toggle_fold_line(line, cx);
             }
         }
     }
@@ -3516,8 +3867,10 @@ impl RichEditor {
             self.place(offset, at_row_end, true, false, cx);
         }
         let hover = self.hover_at(event.position);
-        if hover != self.widgets.hover {
+        let hover_row = self.hover_row_at(event.position);
+        if hover != self.widgets.hover || hover_row != self.hover_row {
             self.widgets.hover = hover;
+            self.hover_row = hover_row;
             cx.notify();
         }
     }
@@ -3825,11 +4178,15 @@ impl Element for RichElement {
                     row.embed = rich_blocks::embed(w, bounds, &theme, window, ecx);
                 }
             }
+            let hover_row = editor.hover_row;
+            let folded = editor.fold_layout.folded_lines();
             Prepaint {
                 rows,
                 quads,
                 theme,
                 metrics,
+                hover_row,
+                folded,
             }
         });
         timing::record("frame", started);
@@ -3876,7 +4233,15 @@ impl Element for RichElement {
                 rich_blocks::paint_widget(w, bounds, &rows_theme, window, cx);
             }
             for b in &row.buttons {
-                rich_blocks::paint_button(b, bounds, &rows_theme, window, cx);
+                let draw = match b.action {
+                    Action::ToggleFold(line) => {
+                        prepaint.hover_row == Some(line) || prepaint.folded.contains(&line)
+                    }
+                    _ => true,
+                };
+                if draw {
+                    rich_blocks::paint_button(b, bounds, &rows_theme, window, cx);
+                }
             }
             if let Some(kind) = row.icon {
                 let icon_size = m.label_icon();
@@ -4001,6 +4366,10 @@ impl Render for RichEditor {
             .on_action(cx.listener(Self::act_table_move_row_down))
             .on_action(cx.listener(Self::act_table_move_col_left))
             .on_action(cx.listener(Self::act_table_move_col_right))
+            .on_action(cx.listener(Self::act_fold))
+            .on_action(cx.listener(Self::act_unfold))
+            .on_action(cx.listener(Self::act_fold_all))
+            .on_action(cx.listener(Self::act_unfold_all))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

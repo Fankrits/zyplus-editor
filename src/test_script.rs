@@ -31,7 +31,7 @@
 //! state <file>              writes key=value lines: path, mode, focus, rich state
 //! echo <text>               logs a marker line
 //! focus <editor|query|replace|tree>  moves keyboard focus (find bar fields, sidebar tree)
-//! rich-action <name>        runs a rich overlay command (bold, slash-N, image-width <n>, etc.)
+//! rich-action <name>        runs a rich overlay or fold command (bold, slash-N, image-width <n>, fold <line>, unfold <line>, fold-all, unfold-all)
 //! image-path <path>         applies an image path to the active rich editor
 //! paste-image <path>        puts an image file on the rich editor's paste path
 //! drop-files <path>...      drops external file paths onto the active rich editor
@@ -575,7 +575,9 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
                             if !editor.test_set_image_width(arg, cx) {
                                 eprintln!("[script] bad image-width action {name:?}");
                             }
-                        } else if !editor.overlay_action(&name, window, cx) {
+                        } else if !editor.test_fold_action(&name, cx)
+                            && !editor.overlay_action(&name, window, cx)
+                        {
                             eprintln!("[script] unknown rich action {name:?}");
                         }
                     });

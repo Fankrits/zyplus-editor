@@ -52,6 +52,7 @@ mod platform;
 mod preview;
 mod rich_blocks;
 mod rich_editor;
+mod rich_fold;
 mod rich_images;
 mod rich_model;
 mod rich_ops;
@@ -7161,6 +7162,10 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::action("Zoom In", ZoomIn),
                 gpui::MenuItem::action("Zoom Out", ZoomOut),
                 gpui::MenuItem::action("Actual Size", ZoomReset),
+                gpui::MenuItem::action("Fold Section", rich_editor::Fold),
+                gpui::MenuItem::action("Unfold Section", rich_editor::Unfold),
+                gpui::MenuItem::action("Fold All", rich_editor::FoldAll),
+                gpui::MenuItem::action("Unfold All", rich_editor::UnfoldAll),
             ],
         },
         gpui::Menu {

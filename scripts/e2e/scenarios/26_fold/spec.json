@@ -1,0 +1,78 @@
+{
+  "description": "Rich editor view-only folding: fold/unfold, caret skips hidden lines, typing/search unfolds, dump/save keep hidden text",
+  "fixtures": [
+    {"src": "fold.md", "dst": "fold.md"}
+  ],
+  "checks": [
+    {
+      "type": "state_equals",
+      "file": "s1_folded.txt",
+      "expected": {"mode": "rich", "folded": "0"}
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_folded.txt",
+      "substr": "hidden one"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_folded.txt",
+      "substr": "hidden two"
+    },
+    {
+      "type": "file_contains",
+      "path": "{ws}/fold.md",
+      "substr": "hidden one"
+    },
+    {
+      "type": "state_equals",
+      "file": "s2_skipped.txt",
+      "expected": {"cursor": "32", "folded": "0"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s3_unfolded.txt",
+      "expected": {"cursor": "2", "folded": ""}
+    },
+    {
+      "type": "state_equals",
+      "file": "s4_down_unfolded.txt",
+      "expected": {"cursor": "8", "folded": ""}
+    },
+    {
+      "type": "state_equals",
+      "file": "s5_fold_all.txt",
+      "expected": {"cursor": "7", "folded": "0,3"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s6_typed_unfolded.txt",
+      "expected": {"folded": "3"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s7_search_unfolded.txt",
+      "expected": {"folded": ""}
+    },
+    {
+      "type": "state_equals",
+      "file": "s8_fold_cmd.txt",
+      "expected": {"folded": ""}
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_final.txt",
+      "substr": "# First!"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_final.txt",
+      "substr": "hidden one"
+    },
+    {
+      "type": "file_contains",
+      "path": "{ws}/fold.md",
+      "substr": "hidden two"
+    }
+  ]
+}
