@@ -1,0 +1,15 @@
+wait 100
+settings appearance
+wait 100
+state {out}/s1_default.txt
+settings glass-opacity 0.5
+wait 100
+state {out}/s2_half.txt
+settings glass-opacity 5
+wait 100
+state {out}/s3_clamped_max.txt
+settings glass-opacity 0.01
+wait 100
+state {out}/s4_clamped_min.txt
+shot appearance.png
+quit

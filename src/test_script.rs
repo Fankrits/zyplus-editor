@@ -49,7 +49,7 @@
 //! menu <x> <y> tab <path>   opens a tab's right-click menu
 //! menu <x> <y> row <path>   opens a sidebar row's right-click menu
 //! menu <x> <y> tree         opens the empty-tree-area menu
-//! settings <section>        opens Settings on general|appearance|extensions|shortcuts|about, or `glass on|off|toggle`
+//! settings <section>        opens Settings on general|appearance|extensions|shortcuts|about, or sets `glass-opacity <0.3-1.0>`
 //! dialog delete <path>      opens the delete confirmation for a path
 //! dialog unsaved <path>     opens the unsaved-changes dialog for a tab
 //! dialog confirm            presses the open delete dialog's Delete button
@@ -941,7 +941,7 @@ impl Zyplus {
         cx.notify();
     }
 
-    /// Opens Settings on the named section, or toggles Glass (`glass on|off|toggle`).
+    /// Opens Settings on the named section, or sets the Glass opacity (`glass-opacity <n>`).
     fn test_settings(&mut self, name: &str, cx: &mut Context<Self>) {
         let section = match name {
             "general" => SettingsSection::General,
@@ -949,16 +949,11 @@ impl Zyplus {
             "extensions" => SettingsSection::Extensions,
             "shortcuts" => SettingsSection::Shortcuts,
             "about" => SettingsSection::About,
-            "glass on" => {
-                self.apply_glass(true, cx);
-                return;
-            }
-            "glass off" => {
-                self.apply_glass(false, cx);
-                return;
-            }
-            "glass toggle" => {
-                self.apply_glass(!self.glass, cx);
+            other if other.starts_with("glass-opacity ") => {
+                match other["glass-opacity ".len()..].trim().parse::<f32>() {
+                    Ok(value) => self.apply_glass_opacity(value, cx),
+                    Err(_) => eprintln!("[script] bad glass-opacity {other:?}"),
+                }
                 return;
             }
             other => {
@@ -1222,7 +1217,8 @@ impl Zyplus {
         ));
         out.push_str(&format!("sidebar_collapsed={}\n", self.sidebar_collapsed));
         out.push_str(&format!("theme={}\n", self.theme_name));
-        out.push_str(&format!("glass={}\n", self.glass));
+        out.push_str(&format!("glass={}\n", self.effective_glass()));
+        out.push_str(&format!("glass_opacity={:.2}\n", self.glass_opacity));
         out.push_str(&format!("editor_zoom={:.2}\n", self.editor_zoom()));
         out.push_str(&format!(
             "native_glass={}\n",

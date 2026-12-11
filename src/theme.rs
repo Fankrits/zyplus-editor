@@ -6,9 +6,20 @@ use gpui::{rgb, Rgba, WindowAppearance};
 
 /// Theme selected on a fresh install when no stored session theme exists.
 pub const DEFAULT_THEME: &str = "system";
-/// Whether frosted translucent window chrome is enabled on a fresh install or
-/// for sessions saved before the `glass` field existed.
-pub const DEFAULT_GLASS: bool = true;
+/// Range and default of the Glass opacity setting: the alpha of the frame wash
+/// laid over the OS backdrop (lower shows more of the blur, higher is more solid).
+pub const GLASS_OPACITY_MIN: f32 = 0.30;
+pub const GLASS_OPACITY_MAX: f32 = 1.0;
+pub const GLASS_OPACITY_DEFAULT: f32 = 0.82;
+
+/// Clamps a stored or dragged opacity into range; NaN and infinity give the default.
+pub fn clamp_glass_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(GLASS_OPACITY_MIN, GLASS_OPACITY_MAX)
+    } else {
+        GLASS_OPACITY_DEFAULT
+    }
+}
 
 /// Translucent chrome alphas when Glass is enabled.
 ///
@@ -477,6 +488,18 @@ impl Theme {
         }
     }
 
+    /// Overrides the alpha of the translucent frame wash (the Glass opacity
+    /// setting). Does nothing when the palette is not in glass mode.
+    pub fn with_frame_opacity(self, opacity: f32) -> Self {
+        if !self.glass {
+            return self;
+        }
+        Self {
+            frame_bg: tint(self.frame_bg, clamp_glass_opacity(opacity)),
+            ..self
+        }
+    }
+
     /// Degrades translucent chrome back to opaque colours when glass is off,
     /// the window is fullscreen, or the OS/display server cannot blur (e.g.
     /// Linux X11).
@@ -705,7 +728,8 @@ mod tests {
         assert_eq!(groups[3], "Catppuccin");
         assert_eq!(groups[7], "Tokyo Night");
         assert_eq!(DEFAULT_THEME, "system");
-        const { assert!(DEFAULT_GLASS) };
+        const { assert!(GLASS_OPACITY_MIN < GLASS_OPACITY_DEFAULT) };
+        const { assert!(GLASS_OPACITY_DEFAULT <= GLASS_OPACITY_MAX) };
         assert_eq!(THEMES[0].id, DEFAULT_THEME);
         assert_eq!(THEMES[0].label, "System");
         // Spot-check against src/lib/theme.ts: [background, surface, accent].
@@ -880,5 +904,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn frame_opacity_overrides_the_wash_alpha_only_in_glass_mode() {
+        for t in THEMES {
+            let base = Theme::for_name(t.id, WindowAppearance::Light);
+            let glass = base.with_glass_native(true, false);
+            let faint = glass.with_frame_opacity(0.4);
+            assert!((faint.frame_bg.a - 0.4).abs() < 1e-6, "{}", t.id);
+            assert_eq!(hex(faint.frame_bg), hex(glass.frame_bg), "rgb unchanged");
+            // Out-of-range values are clamped, never fully transparent.
+            assert_eq!(glass.with_frame_opacity(0.0).frame_bg.a, GLASS_OPACITY_MIN);
+            assert_eq!(glass.with_frame_opacity(9.0).frame_bg.a, GLASS_OPACITY_MAX);
+            // Opaque chrome is left alone.
+            assert_eq!(base.with_frame_opacity(0.4).frame_bg.a, base.frame_bg.a);
+        }
+        assert_eq!(clamp_glass_opacity(f32::NAN), GLASS_OPACITY_DEFAULT);
+        assert_eq!(clamp_glass_opacity(0.1), GLASS_OPACITY_MIN);
     }
 }
