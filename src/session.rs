@@ -27,6 +27,10 @@ fn default_glass() -> bool {
     crate::theme::DEFAULT_GLASS
 }
 
+fn default_editor_zoom() -> f32 {
+    crate::rich_editor::ZOOM_DEFAULT
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -44,6 +48,9 @@ pub struct Session {
     /// Translucent frosted window chrome and OS backdrop blur; defaults to on.
     #[serde(default = "default_glass")]
     pub glass: bool,
+    /// Editor font zoom factor (0.7..=2.0); defaults to 1.0.
+    #[serde(default = "default_editor_zoom")]
+    pub editor_zoom: f32,
     /// Built-in extensions the user turned off (ids: json, csv, chart, codefiles).
     pub disabled_extensions: Vec<String>,
     /// Manual order of a folder's entries, by folder path: names listed here come
@@ -63,6 +70,7 @@ impl Default for Session {
             open_folders: Vec::new(),
             theme: String::new(),
             glass: default_glass(),
+            editor_zoom: default_editor_zoom(),
             disabled_extensions: Vec::new(),
             folder_order: std::collections::BTreeMap::new(),
         }
@@ -264,6 +272,38 @@ mod tests {
         let loaded_on = read_path(&path).unwrap().unwrap();
         assert_eq!(loaded_on.theme, "tokyo-night");
         assert!(loaded_on.glass);
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn editor_zoom_defaults_to_one_for_missing_field_and_round_trips() {
+        assert_eq!(Session::default().editor_zoom, 1.0);
+
+        let base = scratch("editor-zoom-roundtrip");
+        let path = path_in(&base);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Older session files without `editor_zoom` default to 1.0.
+        fs::write(&path, r#"{"theme":"dark","roots":["/notes"]}"#).unwrap();
+        let legacy = read_path(&path).unwrap().unwrap();
+        assert_eq!(legacy.editor_zoom, 1.0);
+
+        let zoomed = Session {
+            editor_zoom: 1.5,
+            ..Session::default()
+        };
+        save_to(&path, &zoomed).unwrap();
+        let loaded = read_path(&path).unwrap().unwrap();
+        assert!((loaded.editor_zoom - 1.5).abs() < f32::EPSILON);
+
+        let zoomed_out = Session {
+            editor_zoom: 0.8,
+            ..Session::default()
+        };
+        save_to(&path, &zoomed_out).unwrap();
+        let loaded_out = read_path(&path).unwrap().unwrap();
+        assert!((loaded_out.editor_zoom - 0.8).abs() < f32::EPSILON);
 
         fs::remove_dir_all(&base).ok();
     }

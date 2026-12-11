@@ -100,6 +100,9 @@ actions!(
         PrevTab,
         ToggleSidebar,
         ToggleMode,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         OpenFile,
         OpenFolder,
         Find,
@@ -551,6 +554,7 @@ struct Zyplus {
     focus_placed: bool,
     theme_name: String,
     glass: bool,
+    editor_zoom: f32,
     /// Cached `WAYLAND_DISPLAY` on Linux so we do not query the environment every frame.
     wayland_display: Option<String>,
     /// Last backdrop appearance sent to `window.set_background_appearance`.
@@ -924,6 +928,7 @@ impl Zyplus {
             focus_placed: false,
             theme_name: default_theme,
             glass: default_glass,
+            editor_zoom: rich_editor::ZOOM_DEFAULT,
             wayland_display: window_chrome::wayland_display_env(platform::Os::current()),
             window_background: None,
             native_glass: native_glass::NativeGlass::default(),
@@ -984,6 +989,7 @@ impl Zyplus {
             migrated_theme = stored.theme == "glass";
             this.theme_name = theme_name;
             this.glass = glass;
+            this.editor_zoom = rich_editor::clamp_zoom(stored.editor_zoom);
             this.autosave = stored.autosave;
             this.sidebar_collapsed = stored.sidebar_collapsed;
             this.sidebar_anim
@@ -1112,6 +1118,7 @@ impl Zyplus {
         let tab_id = self.tabs[index].id;
         let theme_name = self.theme_name.clone();
         let glass = self.effective_glass();
+        let editor_zoom = self.editor_zoom;
         let charts = self.extension_enabled("chart");
         let mermaid = self.extension_enabled("mermaid");
         let katex = self.extension_enabled("katex");
@@ -1120,6 +1127,7 @@ impl Zyplus {
             let mut editor = RichEditor::new(cx);
             editor.theme_name = theme_name;
             editor.glass = glass;
+            editor.set_zoom(editor_zoom, cx);
             editor.set_file_path(Some(std::path::PathBuf::from(&path)), cx);
             editor.set_charts_enabled(charts, cx);
             editor.set_mermaid_enabled(mermaid, cx);
@@ -1198,6 +1206,7 @@ impl Zyplus {
             open_folders: self.open_folders.iter().cloned().collect(),
             theme: self.theme_name.clone(),
             glass: self.glass,
+            editor_zoom: self.editor_zoom,
             disabled_extensions: self.disabled_extensions.iter().cloned().collect(),
             folder_order: self.folder_order.clone(),
         };
@@ -1235,6 +1244,7 @@ impl Zyplus {
         };
         let theme_name = self.theme_name.clone();
         let glass = self.effective_glass();
+        let editor_zoom = self.editor_zoom;
         let workspace = cx.entity();
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -1250,8 +1260,9 @@ impl Zyplus {
                     }
                 });
                 let text = csv.read(cx).text_editor();
-                text.update(cx, |editor, _| {
+                text.update(cx, |editor, cx| {
                     editor.on_cancel = Some(cancel_reporter(workspace.clone()));
+                    editor.set_zoom(editor_zoom, cx);
                 });
                 let mode = csv.read(cx).mode();
                 (TabView::Csv(csv), mode)
@@ -1266,8 +1277,9 @@ impl Zyplus {
                     }
                 });
                 let text = json.read(cx).text_editor();
-                text.update(cx, |editor, _| {
+                text.update(cx, |editor, cx| {
                     editor.on_cancel = Some(cancel_reporter(workspace.clone()));
+                    editor.set_zoom(editor_zoom, cx);
                 });
                 let mode = json.read(cx).mode();
                 (TabView::Json(json), mode)
@@ -1278,6 +1290,7 @@ impl Zyplus {
                     editor.set_text(&content, cx);
                     editor.theme_name = theme_name.clone();
                     editor.glass = glass;
+                    editor.set_zoom(editor_zoom, cx);
                     editor
                 });
                 editor.update(cx, |editor, cx| {
@@ -3422,7 +3435,57 @@ impl Zyplus {
         cx.notify();
     }
 
+    fn apply_editor_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let zoom = rich_editor::clamp_zoom(zoom);
+        if (self.editor_zoom - zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.editor_zoom = zoom;
+        for tab in &self.tabs {
+            if let Some(rich) = &tab.rich {
+                rich.update(cx, |editor, cx| editor.set_zoom(zoom, cx));
+            }
+            match &tab.view {
+                TabView::Text(editor) => editor.update(cx, |editor, cx| editor.set_zoom(zoom, cx)),
+                TabView::Csv(view) => view
+                    .read(cx)
+                    .text_editor()
+                    .update(cx, |editor, cx| editor.set_zoom(zoom, cx)),
+                TabView::Json(view) => view
+                    .read(cx)
+                    .text_editor()
+                    .update(cx, |editor, cx| editor.set_zoom(zoom, cx)),
+            }
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn editor_zoom(&self) -> f32 {
+        self.editor_zoom
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn set_editor_zoom_for_test(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.apply_editor_zoom(zoom, cx);
+    }
+
     // ---- actions -------------------------------------------------------
+
+    fn zoom_in_action(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        let next = rich_editor::step_zoom(self.editor_zoom, rich_editor::ZOOM_STEP);
+        self.apply_editor_zoom(next, cx);
+    }
+
+    fn zoom_out_action(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        let next = rich_editor::step_zoom(self.editor_zoom, -rich_editor::ZOOM_STEP);
+        self.apply_editor_zoom(next, cx);
+    }
+
+    fn zoom_reset_action(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_editor_zoom(rich_editor::ZOOM_DEFAULT, cx);
+    }
 
     fn save_action(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
         self.save_active(cx);
@@ -6799,6 +6862,9 @@ impl Zyplus {
                 .on_action(cx.listener(Self::close_overlay_action))
                 .on_action(cx.listener(Self::toggle_sidebar_action))
                 .on_action(cx.listener(Self::toggle_mode_action))
+                .on_action(cx.listener(Self::zoom_in_action))
+                .on_action(cx.listener(Self::zoom_out_action))
+                .on_action(cx.listener(Self::zoom_reset_action))
                 .on_action(cx.listener(Self::open_file_action))
                 .on_action(cx.listener(Self::open_folder_action))
                 .on_action(cx.listener(Self::find_action))
@@ -7075,6 +7141,10 @@ fn app_menus() -> Vec<gpui::Menu> {
             items: vec![
                 gpui::MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 gpui::MenuItem::action("Toggle Rich / Plain", ToggleMode),
+                gpui::MenuItem::separator(),
+                gpui::MenuItem::action("Zoom In", ZoomIn),
+                gpui::MenuItem::action("Zoom Out", ZoomOut),
+                gpui::MenuItem::action("Actual Size", ZoomReset),
             ],
         },
         gpui::Menu {
