@@ -25,6 +25,7 @@ ratex-types = "0.1.16"
 ratex-parser = { version = "0.1.16", default-features = false }
 ratex-layout = { version = "0.1.16", default-features = false }
 ratex-svg = { version = "0.1.16", default-features = false, features = ["standalone", "embed-fonts"] }
+htmd = { version = "0.7", default-features = false, features = ["ego-tree"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.26"
@@ -37,6 +38,12 @@ core-foundation = "0.10"
 # Blocking HTTP for the update check: rustls on Linux, the OS TLS elsewhere.
 [target.'cfg(target_os = "linux")'.dependencies]
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+x11-clipboard = "0.9"
+wl-clipboard-rs = "0.9"
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.5"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 ureq = { version = "2.12", default-features = false, features = ["native-tls"] }

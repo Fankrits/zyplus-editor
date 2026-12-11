@@ -29,6 +29,7 @@
 mod anim;
 mod app_icon;
 mod chart;
+mod clipboard_html;
 mod csv_view;
 mod diagram_cache;
 mod editor;
@@ -36,6 +37,7 @@ mod export_pdf;
 mod fullscreen_view;
 mod highlight;
 mod history;
+mod html_paste;
 mod json_ops;
 mod json_query;
 mod json_view;
@@ -7063,6 +7065,7 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::action("Cut", editor::Cut),
                 gpui::MenuItem::action("Copy", editor::Copy),
                 gpui::MenuItem::action("Paste", editor::Paste),
+                gpui::MenuItem::action("Paste as Plain Text", editor::PastePlain),
                 gpui::MenuItem::separator(),
                 gpui::MenuItem::action("Select All", editor::SelectAll),
                 gpui::MenuItem::separator(),

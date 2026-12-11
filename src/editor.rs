@@ -122,6 +122,7 @@ actions!(
         SelectWordRight,
         SelectAll,
         Paste,
+        PastePlain,
         Cut,
         Copy,
         Undo,
@@ -1232,6 +1233,10 @@ impl Editor {
         }
     }
 
+    fn paste_plain(&mut self, _: &PastePlain, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste(&Paste, window, cx);
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selection.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1966,6 +1971,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::select_doc_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::paste_plain))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::undo))

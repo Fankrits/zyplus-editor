@@ -23,6 +23,7 @@
 //! drag <x1> <y1> <x2> <y2>  press, move, release
 //! scroll <x> <y> <dy>       wheel by dy px; positive scrolls down
 //! clip <text>               sets the clipboard (\n = newline)
+//! paste-html <file> [plain] feeds an HTML file through the rich paste path (\n = newline in plain)
 //! wait <ms>                 pause before the next command
 //! shot <file.png>           window capture (see below)
 //! dump <file>               writes the active tab's text (rich source in Rich mode)
@@ -102,6 +103,10 @@ enum Cmd {
         dy: f32,
     },
     Clip(String),
+    PasteHtml {
+        path: String,
+        plain: String,
+    },
     Wait(u64),
     Shot(String),
     Dump(String),
@@ -193,6 +198,17 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
                 }
             }
             "clip" => Cmd::Clip(unescape(rest)),
+            "paste-html" => {
+                let trimmed = rest.trim_start();
+                let (path, plain) = match trimmed.split_once(' ') {
+                    Some((path, plain)) => (path.trim().to_string(), unescape(plain)),
+                    None => (trimmed.trim().to_string(), String::new()),
+                };
+                if path.is_empty() {
+                    return Err(format!("line {line_no}: paste-html requires a file path"));
+                }
+                Cmd::PasteHtml { path, plain }
+            }
             "wait" => Cmd::Wait(
                 rest.trim()
                     .parse()
@@ -348,6 +364,27 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
         Cmd::Clip(text) => {
             let text = text.clone();
             let _ = cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+        }
+        Cmd::PasteHtml { path, plain } => {
+            let html = match std::fs::read_to_string(path) {
+                Ok(html) => html,
+                Err(err) => {
+                    eprintln!("[script] paste-html cannot read {path}: {err}");
+                    return;
+                }
+            };
+            let plain = plain.clone();
+            let _ = cx.update_window(handle.into(), |view, _window, cx| {
+                let rich = view
+                    .downcast::<Zyplus>()
+                    .ok()
+                    .and_then(|root| root.read(cx).test_rich());
+                if let Some(rich) = rich {
+                    rich.update(cx, |editor, cx| editor.test_paste_html(&html, &plain, cx));
+                } else {
+                    eprintln!("[script] paste-html ignored: active tab is not in Rich mode");
+                }
+            });
         }
         Cmd::Wait(ms) => {
             cx.background_executor()

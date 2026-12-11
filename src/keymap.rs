@@ -170,6 +170,7 @@ fn text_editing_bindings(os: Os, context: &'static str, escape_early: bool) -> V
         KeyBinding::new(&primary(os, "c"), editor::Copy, c),
         KeyBinding::new(&primary(os, "x"), editor::Cut, c),
         KeyBinding::new(&primary(os, "v"), editor::Paste, c),
+        KeyBinding::new(&primary(os, "shift-v"), editor::PastePlain, c),
         KeyBinding::new(&primary(os, "z"), editor::Undo, c),
         KeyBinding::new(&primary(os, "shift-z"), editor::Redo, c),
     ]);
@@ -313,6 +314,7 @@ const SHORTCUT_GROUPS_MAC: [ShortcutGroup; 4] = [
             ("Find and replace", &["⌘", "⌥", "F"]),
             ("Copy document markdown", &["⌘", "⇧", "C"]),
             ("Copy file path", &["⌘", "⌥", "C"]),
+            ("Paste as plain text", &["⌘", "⇧", "V"]),
         ],
     ),
 ];
@@ -355,6 +357,7 @@ const SHORTCUT_GROUPS_NON_MAC: [ShortcutGroup; 4] = [
             ("Find and replace", &["Ctrl", "Alt", "F"]),
             ("Copy document markdown", &["Ctrl", "Shift", "C"]),
             ("Copy file path", &["Ctrl", "Alt", "C"]),
+            ("Paste as plain text", &["Ctrl", "Shift", "V"]),
         ],
     ),
 ];
@@ -487,6 +490,7 @@ mod tests {
             ("cmd-c", Some("Editor"), "editor::Copy"),
             ("cmd-x", Some("Editor"), "editor::Cut"),
             ("cmd-v", Some("Editor"), "editor::Paste"),
+            ("cmd-shift-v", Some("Editor"), "editor::PastePlain"),
             ("cmd-z", Some("Editor"), "editor::Undo"),
             ("cmd-shift-z", Some("Editor"), "editor::Redo"),
             ("escape", Some("Editor"), "editor::Cancel"),
@@ -523,6 +527,7 @@ mod tests {
             ("cmd-c", Some("RichEditor"), "editor::Copy"),
             ("cmd-x", Some("RichEditor"), "editor::Cut"),
             ("cmd-v", Some("RichEditor"), "editor::Paste"),
+            ("cmd-shift-v", Some("RichEditor"), "editor::PastePlain"),
             ("cmd-z", Some("RichEditor"), "editor::Undo"),
             ("cmd-shift-z", Some("RichEditor"), "editor::Redo"),
             ("tab", Some("RichEditor"), "rich_editor::Indent"),
@@ -696,6 +701,7 @@ mod tests {
                 assert!(has("shift-ctrl-end", Some(ctx), "editor::SelectDocEnd"));
                 assert!(has("ctrl-shift-z", Some(ctx), "editor::Redo"));
                 assert!(has("ctrl-y", Some(ctx), "editor::Redo"));
+                assert!(has("ctrl-shift-v", Some(ctx), "editor::PastePlain"));
 
                 // alt-left / alt-right are macOS-only word moves.
                 let alt_left = Keystroke::parse("alt-left").unwrap();

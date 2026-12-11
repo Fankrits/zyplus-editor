@@ -2749,7 +2749,33 @@ impl RichEditor {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        let text = normalise_newlines(&text);
+        let text = self.maybe_html_paste(&text);
+        self.paste_text(&text, cx);
+    }
+
+    fn act_paste_plain(&mut self, _: &editor::PastePlain, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        self.paste_text(&text, cx);
+    }
+
+    fn maybe_html_paste(&self, plain: &str) -> String {
+        if self.in_table() || self.in_code_block() {
+            return plain.to_string();
+        }
+        let html = crate::clipboard_html::clipboard_html();
+        resolve_paste_text(&self.model, self.cursor(), plain, html.as_deref())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_paste_html(&mut self, html: &str, plain: &str, cx: &mut Context<Self>) {
+        let text = resolve_paste_text(&self.model, self.cursor(), plain, Some(html));
+        self.paste_text(&text, cx);
+    }
+
+    fn paste_text(&mut self, raw_text: &str, cx: &mut Context<Self>) {
+        let text = normalise_newlines(raw_text);
         let sel = self.selection.clone();
         if self.in_table() {
             let clean = crate::rich_table::sanitize_cell_text(&text);
@@ -2975,6 +3001,14 @@ impl RichEditor {
         matches!(
             self.model.lines[self.line_of(self.cursor())].kind,
             LineKind::TableHeader | LineKind::TableDelimiter | LineKind::TableRow
+        )
+    }
+
+    /// Whether the caret is inside a fenced code block.
+    fn in_code_block(&self) -> bool {
+        matches!(
+            self.model.lines[self.line_of(self.cursor())].kind,
+            LineKind::FenceOpen { .. } | LineKind::CodeLine | LineKind::FenceClose
         )
     }
 
@@ -3578,6 +3612,7 @@ impl Render for RichEditor {
             .on_action(cx.listener(Self::act_select_doc_end))
             .on_action(cx.listener(Self::act_select_all))
             .on_action(cx.listener(Self::act_paste))
+            .on_action(cx.listener(Self::act_paste_plain))
             .on_action(cx.listener(Self::act_copy))
             .on_action(cx.listener(Self::act_cut))
             .on_action(cx.listener(Self::act_undo))
@@ -3607,6 +3642,23 @@ impl Render for RichEditor {
             });
         self.overlay_wrap(root, window, cx)
     }
+}
+
+fn resolve_paste_text(model: &Model, cursor: usize, plain: &str, html: Option<&str>) -> String {
+    let line_kind = &model.lines[model.line_index_at(cursor)].kind;
+    let in_table = matches!(
+        line_kind,
+        LineKind::TableHeader | LineKind::TableDelimiter | LineKind::TableRow
+    );
+    let in_fenced_code = matches!(
+        line_kind,
+        LineKind::FenceOpen { .. } | LineKind::CodeLine | LineKind::FenceClose
+    );
+    if in_table || in_fenced_code {
+        return plain.to_string();
+    }
+    html.and_then(|h| crate::html_paste::convert_if_rich(h, plain))
+        .unwrap_or_else(|| plain.to_string())
 }
 
 // ---------------------------------------------------------------- tests
@@ -3765,5 +3817,32 @@ mod tests {
         s.down(30.0, heights.len(), |l| heights[l]);
         assert_eq!(s.line, 1);
         assert!((s.offset - 4.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn html_paste_bypasses_tables_and_fenced_code_blocks() {
+        let html = "<p>Hello <strong>world</strong></p>";
+        let plain = "Hello world";
+
+        let doc = "Intro\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n```rust\nlet x = 1;\n```\n";
+        let model = parse(doc);
+
+        let intro_pos = doc.find("Intro").unwrap();
+        assert_eq!(
+            resolve_paste_text(&model, intro_pos, plain, Some(html)),
+            "Hello **world**"
+        );
+
+        let cell_pos = doc.find("| 1").unwrap() + 2;
+        assert_eq!(
+            resolve_paste_text(&model, cell_pos, plain, Some(html)),
+            plain
+        );
+
+        let code_pos = doc.find("let x").unwrap();
+        assert_eq!(
+            resolve_paste_text(&model, code_pos, plain, Some(html)),
+            plain
+        );
     }
 }
