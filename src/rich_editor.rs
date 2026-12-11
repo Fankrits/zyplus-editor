@@ -1548,19 +1548,15 @@ impl RichEditor {
         }
         if let LineKind::FenceOpen { lang } = &line.kind {
             if plan.collapsed.is_some() {
-                if !lang.is_empty() {
-                    let p = self.shape_mark(f, lang, LABEL_SIZE, LABEL_LH, Role::Muted);
-                    marks.push(Mark {
-                        para: p,
-                        x: f.col_left + CODE_PAD_X,
-                        y: top + 4.0,
-                    });
-                }
                 let hover = self.widgets.hover;
-                let copy = {
+                let (lang_btn, copy) = {
                     let mut ctx = self.block_ctx(f, hover);
-                    rich_blocks::copy_button(&mut ctx, i, top)
+                    (
+                        rich_blocks::lang_button(&mut ctx, i, lang, top),
+                        rich_blocks::copy_button(&mut ctx, i, top),
+                    )
                 };
+                buttons.push(lang_btn);
                 buttons.push(copy);
             }
         }
@@ -2934,8 +2930,8 @@ impl RichEditor {
         })
     }
 
-    /// Runs a widget control: copies a code fence, or edits a table.
-    fn run_action(&mut self, action: Action, cx: &mut Context<Self>) {
+    /// Runs a widget control: copies a code fence, opens the language picker, or edits a table.
+    fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::CopyCode(line) => {
                 let range = self.blocks[self.block_of[line]].lines.clone();
@@ -2951,6 +2947,9 @@ impl RichEditor {
                 })
                 .detach();
                 cx.notify();
+            }
+            Action::CodeLang(line) => {
+                self.toggle_lang_picker(line, window, cx);
             }
             Action::Fullscreen(line) => {
                 let range = self.blocks[self.block_of[line]].lines.clone();
@@ -3070,14 +3069,19 @@ impl RichEditor {
         let modified = event.modifiers.shift || event.modifiers.alt || event.modifiers.secondary();
         if event.click_count == 1 && !modified {
             if let Some(line_start) = self.checkbox_at(event.position) {
+                self.close_lang_picker(cx);
                 self.run(rich_ops::toggle_task(&self.content, line_start), cx);
                 return;
             }
             if let Some(action) = self.button_at(event.position) {
-                self.run_action(action, cx);
+                if !matches!(action, Action::CodeLang(_)) {
+                    self.close_lang_picker(cx);
+                }
+                self.run_action(action, window, cx);
                 return;
             }
         }
+        self.close_lang_picker(cx);
         let (offset, at_row_end) = self.hit(event.position);
         if event.click_count == 1 && event.modifiers.secondary() {
             if let Some(url) = self.link_at(offset) {

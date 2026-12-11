@@ -30,7 +30,7 @@
 //! state <file>              writes key=value lines: path, mode, focus, rich state
 //! echo <text>               logs a marker line
 //! focus <editor|query|replace|tree>  moves keyboard focus (find bar fields, sidebar tree)
-//! rich-action <name>        runs a rich overlay command (bold, slash-N, etc.)
+//! rich-action <name>        runs a rich overlay command (bold, slash-N, code-lang [lang], etc.)
 //! image-path <path>         applies an image path to the active rich editor
 //! click-row <path> [shift|cmd]  a click on a sidebar row (select, then open or toggle); shift extends, cmd toggles
 //! drop-rows <folder>|<slot|into>|<path>|...  drops sidebar rows on a folder at a slot among its entries (a move or a reorder)

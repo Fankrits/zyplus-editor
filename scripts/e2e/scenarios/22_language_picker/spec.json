@@ -1,0 +1,58 @@
+{
+  "description": "Code block language picker: search, Up/Down/Enter/Tab apply, Esc cancel, single-step undo, and headless code-lang",
+  "fixtures": [
+    {"src": "empty.md", "dst": "rich.md"}
+  ],
+  "checks": [
+    {
+      "type": "state_equals",
+      "file": "state.txt",
+      "expected": {"mode": "rich", "dirty": "true"}
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_rust.txt",
+      "substr": "```rust\nfn main() {}\n```"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_after_esc.txt",
+      "substr": "```rust\nfn main() {}\n```"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_csharp.txt",
+      "substr": "```cpp\nfn main() {}\n```"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_python.txt",
+      "substr": "```python\nfn main() {}\n```"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_undo.txt",
+      "substr": "```cpp\nfn main() {}\n```"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/dump_undo.txt",
+      "substr": "```python"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_ts.txt",
+      "substr": "```typescript\nfn main() {}\n```"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_plain.txt",
+      "substr": "```\nfn main() {}\n```"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/dump_plain.txt",
+      "substr": "```typescript"
+    }
+  ]
+}
