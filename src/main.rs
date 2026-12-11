@@ -50,6 +50,7 @@ mod platform;
 mod preview;
 mod rich_blocks;
 mod rich_editor;
+mod rich_fold;
 mod rich_model;
 mod rich_ops;
 pub(crate) mod rich_table;
@@ -7075,6 +7076,11 @@ fn app_menus() -> Vec<gpui::Menu> {
             items: vec![
                 gpui::MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 gpui::MenuItem::action("Toggle Rich / Plain", ToggleMode),
+                gpui::MenuItem::separator(),
+                gpui::MenuItem::action("Fold Section", rich_editor::Fold),
+                gpui::MenuItem::action("Unfold Section", rich_editor::Unfold),
+                gpui::MenuItem::action("Fold All", rich_editor::FoldAll),
+                gpui::MenuItem::action("Unfold All", rich_editor::UnfoldAll),
             ],
         },
         gpui::Menu {

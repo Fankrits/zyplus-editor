@@ -1,0 +1,28 @@
+key end
+key cmd-alt-[
+state {out}/s1_folded.txt
+dump {out}/dump_folded.txt
+key cmd-s
+key home
+key down
+state {out}/s2_skipped.txt
+key up
+key cmd-alt-]
+state {out}/s3_unfolded.txt
+key down
+state {out}/s4_down_unfolded.txt
+rich-action fold-all
+state {out}/s5_fold_all.txt
+type !
+state {out}/s6_typed_unfolded.txt
+key cmd-f
+type tail
+key cmd-g
+key escape
+state {out}/s7_search_unfolded.txt
+rich-action fold 0
+rich-action unfold 0
+state {out}/s8_fold_cmd.txt
+dump {out}/dump_final.txt
+key cmd-s
+quit

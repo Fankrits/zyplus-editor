@@ -244,6 +244,10 @@ pub fn rich_bindings(os: Os) -> Vec<KeyBinding> {
         KeyBinding::new(&primary(os, "shift-7"), rich_editor::OrderedList, c),
         KeyBinding::new(&primary(os, "shift-9"), rich_editor::TaskList, c),
         KeyBinding::new(&primary(os, "shift-."), rich_editor::BlockQuote, c),
+        KeyBinding::new(&primary(os, "alt-["), rich_editor::Fold, c),
+        KeyBinding::new(&primary(os, "alt-]"), rich_editor::Unfold, c),
+        KeyBinding::new(&primary(os, "alt-shift-["), rich_editor::FoldAll, c),
+        KeyBinding::new(&primary(os, "alt-shift-]"), rich_editor::UnfoldAll, c),
     ]);
     out
 }
@@ -302,6 +306,10 @@ const SHORTCUT_GROUPS_MAC: [ShortcutGroup; 4] = [
         &[
             ("Toggle sidebar", &["⌘", "B"]),
             ("Toggle rich / plain text", &["⌘", "E"]),
+            ("Fold section", &["⌘", "⌥", "["]),
+            ("Unfold section", &["⌘", "⌥", "]"]),
+            ("Fold all", &["⌘", "⌥", "⇧", "["]),
+            ("Unfold all", &["⌘", "⌥", "⇧", "]"]),
             ("Settings", &["⌘", ","]),
             ("Keyboard shortcuts", &["⌘", "/"]),
         ],
@@ -344,6 +352,10 @@ const SHORTCUT_GROUPS_NON_MAC: [ShortcutGroup; 4] = [
         &[
             ("Toggle sidebar", &["Ctrl", "B"]),
             ("Toggle rich / plain text", &["Ctrl", "E"]),
+            ("Fold section", &["Ctrl", "Alt", "["]),
+            ("Unfold section", &["Ctrl", "Alt", "]"]),
+            ("Fold all", &["Ctrl", "Alt", "Shift", "["]),
+            ("Unfold all", &["Ctrl", "Alt", "Shift", "]"]),
             ("Settings", &["Ctrl", ","]),
             ("Keyboard shortcuts", &["Ctrl", "/"]),
         ],
@@ -551,6 +563,18 @@ mod tests {
             ),
             ("cmd-shift-9", Some("RichEditor"), "rich_editor::TaskList"),
             ("cmd-shift-.", Some("RichEditor"), "rich_editor::BlockQuote"),
+            ("cmd-alt-[", Some("RichEditor"), "rich_editor::Fold"),
+            ("cmd-alt-]", Some("RichEditor"), "rich_editor::Unfold"),
+            (
+                "cmd-alt-shift-[",
+                Some("RichEditor"),
+                "rich_editor::FoldAll",
+            ),
+            (
+                "cmd-alt-shift-]",
+                Some("RichEditor"),
+                "rich_editor::UnfoldAll",
+            ),
             // Shared editor nav keys
             ("cmd-up", Some("Editor"), "editor::DocStart"),
             ("cmd-down", Some("Editor"), "editor::DocEnd"),

@@ -415,6 +415,8 @@ pub enum Action {
     /// Opens the chart or diagram that starts on this line full screen.
     Fullscreen(usize),
     Table(usize, TableOp),
+    /// Toggles folding of the heading or list item at this line.
+    ToggleFold(usize),
 }
 
 pub struct Widget {
@@ -1223,6 +1225,43 @@ pub fn copy_button(ctx: &mut Ctx, line: usize, top: f32) -> Button {
     }
 }
 
+/// Gutter chevron control for a foldable heading or list item at `line`.
+pub fn fold_button(ctx: &mut Ctx, line: usize, x: f32, y: f32, size: f32, folded: bool) -> Button {
+    let para = shape_plain(
+        ctx,
+        "",
+        ctx.body.clone(),
+        CAPTION_SIZE,
+        CAPTION_LH,
+        ctx.theme.muted,
+        None,
+    );
+    let glyph = 12.0_f32.min(size);
+    Button {
+        rect: Rect {
+            x,
+            y,
+            w: size,
+            h: size,
+        },
+        label: para,
+        at: (x, y),
+        action: Action::ToggleFold(line),
+        icon: Some(if folded {
+            "arrow-right01"
+        } else {
+            "arrow-down01"
+        }),
+        icon_rect: Rect {
+            x: x + (size - glyph) / 2.0,
+            y: y + (size - glyph) / 2.0,
+            w: glyph,
+            h: glyph,
+        },
+        icon_only: true,
+    }
+}
+
 // ---------------------------------------------------------------- painting
 
 fn at(bounds: Bounds<Pixels>, x: f32, y: f32) -> Point<Pixels> {
@@ -1402,15 +1441,17 @@ pub fn paint_button(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let r = abs(bounds, b.rect);
-    window.paint_quad(quad(
-        r,
-        r.size.width.min(r.size.height) / 2.0,
-        t.surface,
-        px(1.0),
-        t.border,
-        BorderStyle::default(),
-    ));
+    if !matches!(b.action, Action::ToggleFold(_)) {
+        let r = abs(bounds, b.rect);
+        window.paint_quad(quad(
+            r,
+            r.size.width.min(r.size.height) / 2.0,
+            t.surface,
+            px(1.0),
+            t.border,
+            BorderStyle::default(),
+        ));
+    }
     paint_button_face(b, bounds, t, window, cx);
 }
 

@@ -30,7 +30,7 @@
 //! state <file>              writes key=value lines: path, mode, focus, rich state
 //! echo <text>               logs a marker line
 //! focus <editor|query|replace|tree>  moves keyboard focus (find bar fields, sidebar tree)
-//! rich-action <name>        runs a rich overlay command (bold, slash-N, etc.)
+//! rich-action <name>        runs a rich overlay or fold command (bold, slash-N, fold <line>, unfold <line>, fold-all, unfold-all)
 //! image-path <path>         applies an image path to the active rich editor
 //! click-row <path> [shift|cmd]  a click on a sidebar row (select, then open or toggle); shift extends, cmd toggles
 //! drop-rows <folder>|<slot|into>|<path>|...  drops sidebar rows on a folder at a slot among its entries (a move or a reorder)
@@ -473,7 +473,9 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
                     .and_then(|root| root.read(cx).test_rich());
                 if let Some(rich) = rich {
                     rich.update(cx, |editor, cx| {
-                        if !editor.overlay_action(&name, window, cx) {
+                        if !editor.test_fold_action(&name, cx)
+                            && !editor.overlay_action(&name, window, cx)
+                        {
                             eprintln!("[script] unknown rich action {name:?}");
                         }
                     });
