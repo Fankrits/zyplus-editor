@@ -1,0 +1,17 @@
+paste-html {ws}/article.html Article Title\nHello world with link.\nFirst\nSecond
+dump {out}/after_article.txt
+key cmd-z
+dump {out}/after_undo.txt
+paste-html {ws}/vscode_spans.html fn main() {}
+dump {out}/after_spans.txt
+key cmd-a
+key backspace
+clip plain-via-shortcut
+key cmd-shift-v
+dump {out}/after_plain_shortcut.txt
+key cmd-a
+key backspace
+type ```rust\n
+paste-html {ws}/article.html plain inside code
+dump {out}/after_code.txt
+quit
