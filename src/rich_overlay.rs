@@ -18,7 +18,10 @@
 
 use super::*;
 
-use gpui::{AnyElement, ClickEvent, Div, PathPromptOptions, SharedString, Stateful, Subscription};
+use gpui::{
+    AnyElement, ClickEvent, Div, KeyDownEvent, PathPromptOptions, SharedString, Stateful,
+    Subscription,
+};
 use std::path::Path;
 
 use crate::editor::Editor;
@@ -38,6 +41,9 @@ const SLASH_W: f32 = 268.0;
 const SLASH_ROW: f32 = 30.0;
 /// Rows the slash menu shows at once; the list scrolls to keep the selection.
 const SLASH_VISIBLE: usize = 10;
+const LANG_W: f32 = 248.0;
+const LANG_ROW: f32 = 28.0;
+const LANG_VISIBLE: usize = 8;
 const LINK_W: f32 = 340.0;
 const LINK_H: f32 = 156.0;
 const TIP_W: f32 = 380.0;
@@ -721,6 +727,26 @@ pub fn place_popup(
     (x, y)
 }
 
+/// Places a dropdown left-aligned to `anchor.x`, below `anchor` when there is
+/// room, flipping above when needed, and clamped inside `view`.
+pub fn place_left_popup(anchor: Rect, size: (f32, f32), view: (f32, f32)) -> (f32, f32) {
+    let (w, h) = size;
+    let (vw, vh) = view;
+    let x = anchor
+        .x
+        .clamp(POPUP_MARGIN, (vw - w - POPUP_MARGIN).max(POPUP_MARGIN));
+    let below = anchor.y + anchor.h + POPUP_GAP;
+    let above = anchor.y - POPUP_GAP - h;
+    let y = if below + h <= vh - POPUP_MARGIN {
+        below
+    } else if above >= POPUP_MARGIN {
+        above
+    } else {
+        (vh - POPUP_MARGIN - h).max(POPUP_MARGIN)
+    };
+    (x, y)
+}
+
 // ---------------------------------------------------------------- state
 
 /// Selection and scroll state for a keyboard-navigable list popup (`Up`, `Down`,
@@ -972,6 +998,34 @@ fn table_menu_entries(menu: &TableContextMenu) -> Vec<TableMenuEntry> {
     ]
 }
 
+/// An open code-block language picker: the opening fence line, highlighted row,
+/// and pixel scroll offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LangPicker {
+    pub line: usize,
+    pub selected: usize,
+    pub top: i32,
+}
+
+impl LangPicker {
+    fn max_top(n: usize) -> i32 {
+        (n.saturating_sub(LANG_VISIBLE) as f32 * LANG_ROW) as i32
+    }
+
+    fn reveal(mut self, n: usize) -> Self {
+        let row = LANG_ROW as i32;
+        let sel_top = self.selected as i32 * row;
+        let view = LANG_VISIBLE as i32 * row;
+        if sel_top < self.top {
+            self.top = sel_top;
+        } else if sel_top + row > self.top + view {
+            self.top = sel_top + row - view;
+        }
+        self.top = self.top.clamp(0, Self::max_top(n));
+        self
+    }
+}
+
 /// An open link popover. `target` is the link being edited, or `None` for a
 /// new link over `sel`.
 #[derive(Clone, Debug)]
@@ -990,6 +1044,9 @@ pub struct Overlays {
     pub(super) dismissed: Option<Range<usize>>,
     /// The selection the heading dropdown was opened on.
     pub(super) dropdown: Option<Range<usize>>,
+    pub(super) lang_picker: Option<LangPicker>,
+    pub(super) lang_input: Entity<Editor>,
+    pub(super) lang_query: String,
     pub(super) link: Option<LinkPopover>,
     pub(super) link_input: Entity<Editor>,
     /// The URL field's text, mirrored through its `on_change`.
@@ -1003,6 +1060,35 @@ pub struct Overlays {
 impl Overlays {
     pub(super) fn new(cx: &mut Context<RichEditor>) -> Self {
         let weak = cx.entity().downgrade();
+        let lang_input = cx.new(|cx| {
+            Editor::new(true, cx)
+                .with_placeholder("Search language…")
+                .with_padding(0.0, 4.0)
+        });
+        lang_input.update(cx, |e, _| {
+            let w = weak.clone();
+            e.on_submit = Some(Box::new(move |cx: &mut App| {
+                let _ = w.update(cx, |this, cx| this.lang_picker_apply_selected(cx));
+            }));
+            let w = weak.clone();
+            e.on_cancel = Some(Box::new(move |cx: &mut App| {
+                let _ = w.update(cx, |this, cx| this.lang_picker_cancel(cx));
+            }));
+            let w = weak.clone();
+            e.on_change = Some(Box::new(move |text: &str, cx: &mut App| {
+                let _ = w.update(cx, |this, cx| {
+                    this.overlays.lang_query = text.to_string();
+                    if let Some(picker) = this.overlays.lang_picker {
+                        this.overlays.lang_picker = Some(LangPicker {
+                            selected: 0,
+                            top: 0,
+                            ..picker
+                        });
+                    }
+                    cx.notify();
+                });
+            }));
+        });
         let link_input = cx.new(|cx| {
             Editor::new(true, cx)
                 .with_placeholder("https://example.com")
@@ -1029,6 +1115,9 @@ impl Overlays {
             slash_pending: None,
             dismissed: None,
             dropdown: None,
+            lang_picker: None,
+            lang_input,
+            lang_query: String::new(),
             link: None,
             link_input,
             link_url: String::new(),
@@ -1173,6 +1262,7 @@ impl RichEditor {
             || self.overlays.link.is_some()
             || self.overlays.slash.is_some()
             || self.overlays.table_menu.is_some()
+            || self.overlays.lang_picker.is_some()
             || self.overlays.dismissed.as_ref() == Some(&self.selection)
         {
             return None;
@@ -1187,6 +1277,7 @@ impl RichEditor {
             && self.overlays.link.is_none()
             && self.overlays.slash.is_none()
             && self.overlays.table_menu.is_none()
+            && self.overlays.lang_picker.is_none()
             && self.overlays.dismissed.as_ref() != Some(&self.selection)
             && !selection_in_code(&self.model, self.selection.clone())
     }
@@ -1208,6 +1299,12 @@ impl RichEditor {
         self.overlays.slash = None;
         self.overlays.dropdown = None;
         self.overlays.table_menu = None;
+        if self.overlays.lang_picker.take().is_some() {
+            self.overlays.lang_query.clear();
+            if refocus {
+                self.overlays.refocus = true;
+            }
+        }
         if self.overlays.link.take().is_some() && refocus {
             self.overlays.refocus = true;
         }
@@ -1226,8 +1323,8 @@ impl RichEditor {
     /// Scrolling closes the popovers and hides the toolbar and tooltip until
     /// the selection changes.
     pub(super) fn overlay_on_scroll(&mut self) {
-        let had_link = self.overlays.link.is_some();
-        self.overlays_close(had_link);
+        let had_input = self.overlays.link.is_some() || self.overlays.lang_picker.is_some();
+        self.overlays_close(had_input);
         self.overlays.dismissed = Some(self.selection.clone());
     }
 
@@ -1259,6 +1356,10 @@ impl RichEditor {
         if key == OverlayKey::Escape {
             if self.overlays.table_menu.take().is_some() {
                 cx.notify();
+                return true;
+            }
+            if self.overlays.lang_picker.is_some() {
+                self.lang_picker_cancel(cx);
                 return true;
             }
             if self.overlays.dropdown.is_some() {
@@ -1381,9 +1482,21 @@ impl RichEditor {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        if !self.focus.is_focused(window) && !link_focused {
+        let lang_focused = self
+            .overlays
+            .lang_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if !self.focus.is_focused(window) && !link_focused && !lang_focused {
             self.overlays_close(false);
             self.overlays.dismissed = None;
+        }
+        if let Some(picker) = self.overlays.lang_picker {
+            if !self.lang_picker_eligible(picker.line) {
+                self.overlays.lang_picker = None;
+                self.overlays.lang_query.clear();
+            }
         }
         if self
             .overlays
@@ -1488,6 +1601,45 @@ impl RichEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if name == "code-lang" || name == "code-lang-open" {
+            let target = self
+                .overlays
+                .lang_picker
+                .map(|p| p.line)
+                .filter(|&l| self.lang_picker_eligible(l))
+                .or_else(|| (0..self.model.lines.len()).find(|&l| self.lang_picker_eligible(l)));
+            if let Some(line) = target {
+                self.open_lang_picker(line, window, cx);
+                return true;
+            }
+            return false;
+        }
+        if let Some(raw) = name.strip_prefix("code-lang ") {
+            let target = self
+                .overlays
+                .lang_picker
+                .map(|p| p.line)
+                .filter(|&l| self.lang_picker_eligible(l))
+                .or_else(|| (0..self.model.lines.len()).find(|&l| self.lang_picker_eligible(l)));
+            if let Some(line) = target {
+                let arg = raw.trim();
+                let resolved = if arg.eq_ignore_ascii_case("plain")
+                    || arg.eq_ignore_ascii_case("plaintext")
+                    || arg.eq_ignore_ascii_case("none")
+                {
+                    ""
+                } else {
+                    arg
+                };
+                if self.overlays.lang_picker.take().is_some() {
+                    self.overlays.lang_query.clear();
+                    self.overlays.refocus = true;
+                }
+                self.apply_fence_lang(line, resolved, cx);
+                return true;
+            }
+            return false;
+        }
         match OverlayCmd::from_name(name) {
             Some(cmd) => {
                 self.overlay_command(cmd, window, cx);
@@ -1495,6 +1647,174 @@ impl RichEditor {
             }
             None => false,
         }
+    }
+
+    // ---- code block language picker ------------------------------------
+
+    fn lang_picker_eligible(&self, line: usize) -> bool {
+        let Some(parsed) = self.model.lines.get(line) else {
+            return false;
+        };
+        if !matches!(parsed.kind, LineKind::FenceOpen { .. }) {
+            return false;
+        }
+        if self.rendered_widget(line).is_some() {
+            return false;
+        }
+        !self.block_touched(self.block_of[line])
+    }
+
+    fn lang_picker_entries(&self) -> Vec<crate::rich_lang_picker::LangEntry> {
+        crate::rich_lang_picker::entries(
+            self.widgets.charts,
+            crate::rich_blocks::is_mermaid_enabled(),
+            crate::rich_blocks::is_katex_enabled(),
+        )
+    }
+
+    fn lang_picker_anchor(&self, line: usize) -> Option<Rect> {
+        let row = self.last_rows.iter().find(|r| r.index == line)?;
+        row.buttons
+            .iter()
+            .find(|b| b.action == Action::CodeLang(line))
+            .map(|b| b.rect)
+            .or(Some(Rect {
+                x: row.col_left + 8.0,
+                y: row.top + 3.0,
+                w: 80.0,
+                h: 17.0,
+            }))
+    }
+
+    pub(super) fn toggle_lang_picker(
+        &mut self,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .overlays
+            .lang_picker
+            .is_some_and(|picker| picker.line == line)
+        {
+            self.lang_picker_cancel(cx);
+            return;
+        }
+        self.open_lang_picker(line, window, cx);
+    }
+
+    pub(super) fn open_lang_picker(
+        &mut self,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.lang_picker_eligible(line) {
+            return;
+        }
+        self.overlays.slash = None;
+        self.overlays.dropdown = None;
+        self.overlays.link = None;
+        self.overlays.refocus = false;
+        self.overlays.lang_query.clear();
+        self.overlays.lang_picker = Some(LangPicker {
+            line,
+            selected: 0,
+            top: 0,
+        });
+        let theme_name = self.theme_name.clone();
+        let input = self.overlays.lang_input.clone();
+        input.update(cx, |e, cx| {
+            let hook = e.on_change.take();
+            e.set_theme(&theme_name, cx);
+            e.set_text("", cx);
+            e.on_change = hook;
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    pub(super) fn close_lang_picker(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.lang_picker.take().is_some() {
+            self.overlays.lang_query.clear();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn lang_picker_cancel(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.lang_picker.take().is_some() {
+            self.overlays.lang_query.clear();
+            self.overlays.refocus = true;
+        }
+        cx.notify();
+    }
+
+    fn lang_picker_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(picker) = self.overlays.lang_picker else {
+            return;
+        };
+        let entries = self.lang_picker_entries();
+        let ranked = crate::rich_lang_picker::rank_langs(&entries, &self.overlays.lang_query);
+        let n = ranked.len();
+        if n == 0 {
+            return;
+        }
+        let next = (picker.selected.min(n - 1) as isize + delta).rem_euclid(n as isize) as usize;
+        self.overlays.lang_picker = Some(
+            LangPicker {
+                selected: next,
+                ..picker
+            }
+            .reveal(n),
+        );
+        cx.notify();
+    }
+
+    fn lang_picker_apply_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.overlays.lang_picker else {
+            return;
+        };
+        let entries = self.lang_picker_entries();
+        let ranked = crate::rich_lang_picker::rank_langs(&entries, &self.overlays.lang_query);
+        if ranked.is_empty() {
+            return;
+        }
+        let entry_idx = ranked[picker.selected.min(ranked.len() - 1)];
+        self.lang_picker_apply_index(entry_idx, cx);
+    }
+
+    fn lang_picker_apply_index(&mut self, entry_idx: usize, cx: &mut Context<Self>) {
+        let Some(picker) = self.overlays.lang_picker.take() else {
+            return;
+        };
+        let entries = self.lang_picker_entries();
+        let Some(entry) = entries.get(entry_idx) else {
+            self.overlays.lang_query.clear();
+            self.overlays.refocus = true;
+            cx.notify();
+            return;
+        };
+        let fence = entry.fence.clone();
+        self.overlays.lang_query.clear();
+        self.overlays.refocus = true;
+        self.apply_fence_lang(picker.line, &fence, cx);
+    }
+
+    fn apply_fence_lang(&mut self, line: usize, lang: &str, cx: &mut Context<Self>) {
+        let Some(line_info) = self.model.lines.get(line) else {
+            cx.notify();
+            return;
+        };
+        let offset = line_info.range.start;
+        let Some(mut edit) = crate::rich_lang_picker::set_fence_lang(&self.content, offset, lang)
+        else {
+            cx.notify();
+            return;
+        };
+        edit.selection = crate::rich_lang_picker::shift_selection(self.selection.clone(), &edit);
+        self.apply_edit(edit, cx);
+        self.follow_caret = false;
     }
 
     /// Cmd-K: opens the URL popover, prefilled when the caret is in a link.
@@ -1510,6 +1830,7 @@ impl RichEditor {
             .unwrap_or_default();
         self.overlays.dropdown = None;
         self.overlays.slash = None;
+        self.overlays.refocus = false;
         self.overlays.link_url = url.clone();
         self.overlays.link = Some(LinkPopover {
             target,
@@ -1625,6 +1946,18 @@ impl RichEditor {
                 let h = rows as f32 * SLASH_ROW + 12.0;
                 let (x, y) = place_popup(anchor, (SLASH_W, h), view, false);
                 out.push(self.slash_el(&t, (x, y), &ranked, cx));
+            }
+        }
+
+        if let Some(picker) = self.overlays.lang_picker {
+            if let Some(anchor) = self.lang_picker_anchor(picker.line) {
+                let entries = self.lang_picker_entries();
+                let ranked =
+                    crate::rich_lang_picker::rank_langs(&entries, &self.overlays.lang_query);
+                let rows = ranked.len().clamp(1, LANG_VISIBLE);
+                let h = 28.0 + 4.0 + 8.0 + rows as f32 * LANG_ROW + 2.0;
+                let (x, y) = place_left_popup(anchor, (LANG_W, h), view);
+                out.push(self.lang_picker_el(&t, (x, y), picker, &entries, &ranked, cx));
             }
         }
 
@@ -1998,10 +2331,10 @@ impl RichEditor {
                     row = row
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             this.overlays.table_menu = None;
-                            this.run_action(Action::Table(line, op), cx);
+                            this.run_action(Action::Table(line, op), window, cx);
                         }));
                 }
                 row.into_any_element()
@@ -2048,6 +2381,165 @@ impl RichEditor {
             )
             .child(panel)
             .into_any_element()
+    }
+
+    fn lang_picker_el(
+        &self,
+        t: &Theme,
+        at: (f32, f32),
+        picker: LangPicker,
+        entries: &[crate::rich_lang_picker::LangEntry],
+        ranked: &[usize],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = picker.selected.min(ranked.len().saturating_sub(1));
+        let top = picker.top.clamp(0, LangPicker::max_top(ranked.len()));
+        let first = (top as f32 / LANG_ROW).floor() as usize;
+        let search = div()
+            .h(px(28.0))
+            .px_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.bg)
+            .overflow_hidden()
+            .child(crate::app_icon::icon("search01", 13.0).text_color(t.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.overlays.lang_input.clone()),
+            );
+        let mut root = panel(t)
+            .left(px(at.0))
+            .top(px(at.1))
+            .w(px(LANG_W))
+            .p_1()
+            .gap_1()
+            .capture_action::<crate::editor::Up>(cx.listener(
+                |this, _: &crate::editor::Up, _, cx| {
+                    this.lang_picker_move(-1, cx);
+                },
+            ))
+            .capture_action::<crate::editor::Down>(cx.listener(
+                |this, _: &crate::editor::Down, _, cx| {
+                    this.lang_picker_move(1, cx);
+                },
+            ))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let m = event.keystroke.modifiers;
+                if m.platform || m.control || m.alt || m.function || m.shift {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        this.lang_picker_move(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        this.lang_picker_move(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "tab" => {
+                        this.lang_picker_apply_selected(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+                let entries = this.lang_picker_entries();
+                let n =
+                    crate::rich_lang_picker::rank_langs(&entries, &this.overlays.lang_query).len();
+                if let Some(picker) = this.overlays.lang_picker {
+                    let delta = f32::from(event.delta.pixel_delta(px(LANG_ROW)).y);
+                    let top = (picker.top - delta as i32).clamp(0, LangPicker::max_top(n));
+                    if top != picker.top {
+                        this.overlays.lang_picker = Some(LangPicker { top, ..picker });
+                        cx.notify();
+                    }
+                }
+                cx.stop_propagation();
+            }))
+            .child(search);
+
+        if ranked.is_empty() {
+            root = root.child(
+                div()
+                    .h(px(LANG_ROW))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .text_color(t.muted)
+                    .child("No matching languages"),
+            );
+        }
+
+        let hover = t.hover;
+        for (pos, &entry_idx) in ranked.iter().enumerate().skip(first).take(LANG_VISIBLE) {
+            let entry = &entries[entry_idx];
+            let active = pos == selected;
+            let mut row = div()
+                .id(SharedString::from(format!("rich-lang-{entry_idx}")))
+                .h(px(LANG_ROW))
+                .px_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded(px(5.0))
+                .text_size(px(12.0))
+                .text_color(if active { t.accent } else { t.fg })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover));
+            if active {
+                row = row.bg(t.accent_soft);
+            }
+            row = row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(entry.name.clone()),
+                )
+                .when(!entry.fence.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(if active { t.accent } else { t.muted })
+                            .child(entry.fence.clone()),
+                    )
+                })
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        if let Some(picker) = this.overlays.lang_picker {
+                            if picker.selected != pos {
+                                this.overlays.lang_picker = Some(LangPicker {
+                                    selected: pos,
+                                    ..picker
+                                });
+                                cx.notify();
+                            }
+                        }
+                    }
+                }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.lang_picker_apply_index(entry_idx, cx)
+                }));
+            root = root.child(row);
+        }
+        root.into_any_element()
     }
 
     fn link_el(

@@ -529,6 +529,8 @@ pub struct Button {
 pub enum Action {
     /// Copies the code of the fence that starts on this line.
     CopyCode(usize),
+    /// Opens the language picker for the collapsed fence that starts on this line.
+    CodeLang(usize),
     /// Opens the chart or diagram that starts on this line full screen.
     Fullscreen(usize),
     Table(usize, TableOp),
@@ -1341,6 +1343,49 @@ fn build_chart(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
             Action::Fullscreen(lines.start),
             12.0,
         )],
+    }
+}
+
+/// The language picker button at the top left of a collapsed code fence
+/// starting on `line`. `top` is the element-local top of that fence's first row.
+pub fn lang_button(ctx: &mut Ctx, line: usize, lang: &str, top: f32) -> Button {
+    let label = crate::rich_lang_picker::badge_label(lang);
+    let caption_size = ctx.s(CAPTION_SIZE);
+    let caption_lh = ctx.s(CAPTION_LH);
+    let btn_h = ctx.s(FENCE_BUTTON_H);
+    let para = shape_plain(
+        ctx,
+        label,
+        ctx.body.clone(),
+        caption_size,
+        caption_lh,
+        ctx.theme.muted,
+        None,
+    );
+    let glyph = ctx.s(11.0);
+    let pad_x = ctx.s(8.0);
+    let gap = ctx.s(3.0);
+    let label_w = text_width(&para);
+    let w = pad_x + label_w + gap + glyph + pad_x;
+    let rect = Rect {
+        x: ctx.col_left + ctx.s(8.0),
+        y: top + ctx.s(3.0),
+        w,
+        h: btn_h,
+    };
+    Button {
+        rect,
+        label: para,
+        at: (rect.x + pad_x, rect.y + (btn_h - caption_lh) / 2.0),
+        action: Action::CodeLang(line),
+        icon: Some("arrow-down01"),
+        icon_rect: Rect {
+            x: rect.x + pad_x + label_w + gap,
+            y: rect.y + (btn_h - glyph) / 2.0,
+            w: glyph,
+            h: glyph,
+        },
+        icon_only: false,
     }
 }
 

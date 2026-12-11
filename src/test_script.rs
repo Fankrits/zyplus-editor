@@ -31,7 +31,7 @@
 //! state <file>              writes key=value lines: path, mode, focus, rich state
 //! echo <text>               logs a marker line
 //! focus <editor|query|replace|tree>  moves keyboard focus (find bar fields, sidebar tree)
-//! rich-action <name>        runs a rich overlay or fold command (bold, slash-N, image-width <n>, fold <line>, unfold <line>, fold-all, unfold-all)
+//! rich-action <name>        runs a rich overlay or fold command (bold, slash-N, code-lang [lang], image-width <n>, fold <line>, unfold <line>, fold-all, unfold-all)
 //! image-path <path>         applies an image path to the active rich editor
 //! paste-image <path>        puts an image file on the rich editor's paste path
 //! drop-files <path>...      drops external file paths onto the active rich editor

@@ -54,6 +54,7 @@ mod rich_blocks;
 mod rich_editor;
 mod rich_fold;
 mod rich_images;
+mod rich_lang_picker;
 mod rich_model;
 mod rich_ops;
 pub(crate) mod rich_table;

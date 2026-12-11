@@ -1,0 +1,46 @@
+type Intro
+key enter
+type /
+wait 100
+rich-action slash-8
+type fn main() {}
+key cmd-up
+wait 100
+rich-action code-lang
+wait 100
+type rus
+key enter
+wait 50
+dump {out}/dump_rust.txt
+rich-action code-lang
+wait 100
+type pyth
+key escape
+wait 50
+dump {out}/dump_after_esc.txt
+rich-action code-lang
+wait 100
+type c
+key down
+key down
+key up
+key enter
+wait 50
+dump {out}/dump_csharp.txt
+rich-action code-lang
+wait 100
+type pyth
+key tab
+wait 50
+dump {out}/dump_python.txt
+key cmd-z
+wait 50
+dump {out}/dump_undo.txt
+rich-action code-lang typescript
+wait 50
+dump {out}/dump_ts.txt
+rich-action code-lang plain
+wait 50
+dump {out}/dump_plain.txt
+state {out}/state.txt
+quit
