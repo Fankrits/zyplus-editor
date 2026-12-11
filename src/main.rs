@@ -5627,7 +5627,7 @@ impl Zyplus {
             .child(settings_nav_item(
                 theme,
                 cx,
-                "Theme",
+                "Appearance",
                 "paint-board",
                 SettingsSection::Appearance,
                 section == SettingsSection::Appearance,
