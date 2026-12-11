@@ -662,7 +662,7 @@ struct Mark {
 }
 
 /// One visible source line, laid out.
-struct Row {
+pub(crate) struct Row {
     index: usize,
     /// Element-local top of the line box (margins included).
     top: f32,
@@ -682,7 +682,7 @@ struct Row {
     marks: Vec<Mark>,
     block: usize,
     /// A block widget that starts on this line (rendered, not raw).
-    widget: Option<Widget>,
+    pub(crate) widget: Option<Widget>,
     /// The widget's element (chart, picture), prepainted in prepaint.
     embed: Option<gpui::AnyElement>,
     /// Controls drawn on this row (a code fence's copy button).
@@ -730,12 +730,12 @@ struct Frame {
 }
 
 #[derive(Default)]
-struct LayoutState {
+pub(crate) struct LayoutState {
     shapes: ShapeCache,
     /// Hash of the column width and font the heights were measured with.
     key: u64,
     /// Measured height of each line, by line index.
-    heights: Vec<Option<f32>>,
+    pub(crate) heights: Vec<Option<f32>>,
     /// Tokens of whole code blocks, by hash of language and text.
     code: HashMap<u64, Rc<Tokens>>,
 }
@@ -753,13 +753,13 @@ struct Prepaint {
 
 pub struct RichEditor {
     focus: FocusHandle,
-    content: String,
-    model: Model,
-    blocks: Vec<Block>,
+    pub(crate) content: String,
+    pub(crate) model: Model,
+    pub(crate) blocks: Vec<Block>,
     /// Block index of every line.
-    block_of: Vec<usize>,
+    pub(crate) block_of: Vec<usize>,
     /// Byte offsets into `content`, always on a char boundary.
-    selection: Range<usize>,
+    pub(crate) selection: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
     scroll: Scroll,
@@ -778,25 +778,28 @@ pub struct RichEditor {
     typing_run: bool,
     last_bounds: Option<Bounds<Pixels>>,
     /// The rows the last paint drew, for hit-testing and IME.
-    last_rows: Vec<Row>,
+    pub(crate) last_rows: Vec<Row>,
     /// Find matches, sorted by start, in source offsets.
     search_ranges: Vec<Range<usize>>,
     search_active: Option<Range<usize>>,
     selecting: bool,
+    pub(crate) hover_resize_handle: bool,
     /// Palette id from `theme::THEMES`.
     pub theme_name: String,
     /// Whether translucent glass chrome is active (lets the parent
     /// `rounded_panel` paint the rounded card background cleanly).
     pub glass: bool,
     zoom: f32,
-    layout: LayoutState,
+    pub(crate) layout: LayoutState,
     /// Widget state: file path, chart switch, hover, last copy.
-    widgets: rich_blocks::BlockState,
+    pub(crate) widgets: rich_blocks::BlockState,
     /// Called with the whole source after every edit.
     pub on_change: Option<Box<dyn Fn(&str, &mut App)>>,
     pub on_cancel: Option<Box<dyn Fn(&mut App)>>,
     /// Called with a chart or Mermaid fence's kind and source when its full-screen button is pressed.
     pub on_fullscreen: Option<Box<dyn Fn(WidgetKind, &str, &mut App)>>,
+    /// Called to show a transient non-blocking status notice (e.g. unsaved image paste).
+    pub on_notice: Option<Box<dyn Fn(&str, &mut App)>>,
     overlays: Overlays,
 }
 
@@ -826,6 +829,7 @@ impl RichEditor {
             search_ranges: Vec::new(),
             search_active: None,
             selecting: false,
+            hover_resize_handle: false,
             theme_name: "system".to_string(),
             glass: false,
             zoom: ZOOM_DEFAULT,
@@ -834,6 +838,7 @@ impl RichEditor {
             on_change: None,
             on_cancel: None,
             on_fullscreen: None,
+            on_notice: None,
             overlays: Overlays::new(cx),
         };
         this.reparse();
@@ -1217,7 +1222,7 @@ impl RichEditor {
         }
     }
 
-    fn cursor(&self) -> usize {
+    pub(crate) fn cursor(&self) -> usize {
         if self.reversed {
             self.selection.start
         } else {
@@ -1907,6 +1912,7 @@ impl RichEditor {
             hover,
             copied,
             selection: self.selection.clone(),
+            image_resize: self.widgets.image_resize,
         }
     }
 
@@ -3020,6 +3026,9 @@ impl RichEditor {
     }
 
     fn act_paste(&mut self, _: &editor::Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if self.try_paste_image(cx) {
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
@@ -3129,7 +3138,7 @@ impl RichEditor {
     // ---- mouse and wheel --------------------------------------------------
 
     /// Element-local point of a window-space position.
-    fn local(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
+    pub(crate) fn local(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
         let b = self.last_bounds?;
         Some((
             f32::from(position.x - b.left()),
@@ -3138,7 +3147,7 @@ impl RichEditor {
     }
 
     /// The caret position under a window-space point, and its row-end flag.
-    fn hit(&self, position: Point<Pixels>) -> (usize, bool) {
+    pub(crate) fn hit(&self, position: Point<Pixels>) -> (usize, bool) {
         let Some((x, y)) = self.local(position) else {
             return (self.cursor(), false);
         };
@@ -3178,7 +3187,13 @@ impl RichEditor {
         let (x, y) = self.local(position)?;
         self.last_rows.iter().find_map(|row| {
             let w = row.widget.as_ref()?;
-            if !w.rect.contains(x, y) {
+            let inside = match &w.body {
+                rich_blocks::Body::Image { rect, handle, .. } => {
+                    rect.contains(x, y) || handle.is_some_and(|h| h.contains(x, y))
+                }
+                _ => w.rect.contains(x, y),
+            };
+            if !inside {
                 return None;
             }
             let (r, c) = w.cell_hover(x, y);
@@ -3343,6 +3358,9 @@ impl RichEditor {
         self.overlays.table_menu = None;
         window.focus(&self.focus);
         let modified = event.modifiers.shift || event.modifiers.alt || event.modifiers.secondary();
+        if !modified && self.image_mouse_down(event, cx) {
+            return;
+        }
         if event.click_count == 1 && !modified {
             if let Some(line_start) = self.checkbox_at(event.position) {
                 self.run(rich_ops::toggle_task(&self.content, line_start), cx);
@@ -3443,6 +3461,9 @@ impl RichEditor {
     }
 
     pub(crate) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.image_mouse_up(cx) {
+            return;
+        }
         self.selecting = false;
         cx.notify();
     }
@@ -3453,6 +3474,9 @@ impl RichEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_mouse_move(event, cx) {
+            return;
+        }
         if self.selecting {
             let (offset, at_row_end) = self.hit(event.position);
             self.place(offset, at_row_end, true, false, cx);
@@ -3874,7 +3898,14 @@ impl Render for RichEditor {
         let root = div()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
-            .cursor(CursorStyle::IBeam)
+            .cursor(
+                if self.widgets.image_resize.is_some() || self.hover_resize_handle {
+                    CursorStyle::ResizeUpRightDownLeft
+                } else {
+                    CursorStyle::IBeam
+                },
+            )
+            .on_drop(cx.listener(Self::on_drop_external))
             .flex()
             .flex_col()
             .size_full()

@@ -193,7 +193,7 @@ fn file_url_to_path_for(url: &str, os: Os) -> Option<String> {
 }
 
 /// Decodes `%XX` escapes. Returns `None` if the decoded bytes are not UTF-8.
-fn percent_decode(s: &str) -> Option<String> {
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

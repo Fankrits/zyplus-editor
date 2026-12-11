@@ -50,6 +50,7 @@ mod platform;
 mod preview;
 mod rich_blocks;
 mod rich_editor;
+mod rich_images;
 mod rich_model;
 mod rich_ops;
 pub(crate) mod rich_table;
@@ -363,6 +364,16 @@ fn cancel_reporter(workspace: Entity<Zyplus>) -> Box<dyn Fn(&mut App)> {
             workspace.update(cx, |this, cx| {
                 this.close_overlay(None, cx);
             });
+        });
+    })
+}
+
+fn notice_reporter(workspace: Entity<Zyplus>) -> Box<dyn Fn(&str, &mut App)> {
+    Box::new(move |msg, cx| {
+        let msg = msg.to_string();
+        let workspace = workspace.clone();
+        cx.defer(move |cx| {
+            workspace.update(cx, |this, cx| this.set_notice(msg, true, cx));
         });
     })
 }
@@ -1138,7 +1149,8 @@ impl Zyplus {
         rich.update(cx, |editor, _| {
             editor.on_change = Some(edit_reporter(workspace.clone(), tab_id));
             editor.on_fullscreen = Some(fullscreen_reporter(workspace.clone()));
-            editor.on_cancel = Some(cancel_reporter(workspace));
+            editor.on_cancel = Some(cancel_reporter(workspace.clone()));
+            editor.on_notice = Some(notice_reporter(workspace));
         });
         self.tabs[index].rich = Some(rich);
     }
