@@ -56,6 +56,7 @@
 //! fullscreen scroll <dx> <dy>    two-finger scroll (pan) over the viewer
 //! fullscreen drag <x1> <y1> <x2> <y2>  drag in the viewer
 //! fullscreen dblclick <x> <y>    double click in the viewer
+//! zoom <factor>             sets the editor font zoom (0.7..=2.0)
 //! quit                      exits the app
 //! ```
 //!
@@ -126,6 +127,7 @@ enum Cmd {
     Json(String),
     /// Full-screen viewer commands (`open`, `wheel`, `scroll`, `drag`, `dblclick`).
     Fullscreen(String),
+    Zoom(f32),
     Quit,
 }
 
@@ -216,6 +218,7 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
             "replace-all" => Cmd::ReplaceAll,
             "json" => Cmd::Json(rest.trim().to_string()),
             "fullscreen" => Cmd::Fullscreen(rest.trim().to_string()),
+            "zoom" => Cmd::Zoom(num(rest)?),
             "quit" => Cmd::Quit,
             other => return Err(format!("line {line_no}: unknown command {other:?}")),
         };
@@ -455,6 +458,10 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
         Cmd::Settings(name) => {
             let name = name.clone();
             let _ = handle.update(cx, |root, _, cx| root.test_settings(&name, cx));
+        }
+        Cmd::Zoom(factor) => {
+            let factor = *factor;
+            let _ = handle.update(cx, |root, _, cx| root.set_editor_zoom_for_test(factor, cx));
         }
         Cmd::Dialog(spec) => {
             let spec = spec.clone();
@@ -1073,6 +1080,7 @@ impl Zyplus {
         out.push_str(&format!("sidebar_collapsed={}\n", self.sidebar_collapsed));
         out.push_str(&format!("theme={}\n", self.theme_name));
         out.push_str(&format!("glass={}\n", self.glass));
+        out.push_str(&format!("editor_zoom={:.2}\n", self.editor_zoom()));
         out.push_str(&format!(
             "native_glass={}\n",
             self.native_glass.is_visible()

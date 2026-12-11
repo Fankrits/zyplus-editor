@@ -180,14 +180,24 @@ pub fn resolve_image(url: &str, base: Option<&Path>) -> Option<ImageSource> {
 /// Size of an image drawn in a column of `col_w`: its natural size, shrunk to
 /// the column width and to `IMG_MAX_H` tall, keeping the aspect ratio.
 pub fn image_size(natural: (f32, f32), col_w: f32) -> (f32, f32) {
+    image_size_capped(natural, col_w, IMG_MAX_H, URL_IMG_W, URL_IMG_H)
+}
+
+fn image_size_capped(
+    natural: (f32, f32),
+    col_w: f32,
+    max_h: f32,
+    fallback_w: f32,
+    fallback_h: f32,
+) -> (f32, f32) {
     let (nw, nh) = natural;
     if nw <= 0.0 || nh <= 0.0 {
-        return (col_w.min(URL_IMG_W), URL_IMG_H);
+        return (col_w.min(fallback_w), fallback_h);
     }
     let mut w = nw.min(col_w);
     let mut h = w * nh / nw;
-    if h > IMG_MAX_H {
-        h = IMG_MAX_H;
+    if h > max_h {
+        h = max_h;
         w = h * nw / nh;
     }
     (w, h)
@@ -548,6 +558,7 @@ pub struct Ctx<'a> {
     pub theme: &'a Theme,
     pub col_left: f32,
     pub col_w: f32,
+    pub scale: f32,
     /// The markdown file, for relative image paths.
     pub base: Option<&'a Path>,
     pub dims: &'a mut HashMap<String, Option<(f32, f32)>>,
@@ -555,6 +566,12 @@ pub struct Ctx<'a> {
     /// First line of the code fence whose copy button shows "Copied".
     pub copied: Option<usize>,
     pub selection: Range<usize>,
+}
+
+impl<'a> Ctx<'a> {
+    fn s(&self, v: f32) -> f32 {
+        v * self.scale
+    }
 }
 
 fn text_width(p: &WrappedText) -> f32 {
@@ -665,14 +682,16 @@ fn cell_para(
     header: bool,
     wrap: Option<f32>,
 ) -> Rc<WrappedText> {
+    let cell_size = ctx.s(CELL_SIZE);
+    let cell_lh = ctx.s(CELL_LH);
     let runs = runs_for(disp, &ctx.body, &ctx.mono, ctx.theme.fg, header, ctx.theme);
     ctx.shapes.get_or_shape(
         ctx.ts,
         &disp.text,
-        px(CELL_SIZE),
+        px(cell_size),
         &runs,
         wrap.map(px),
-        px(CELL_LH),
+        px(cell_lh),
     )
 }
 
@@ -732,12 +751,21 @@ fn build_table(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover
     let src = parse_table(ctx.content, &ctx.lines[lines.clone()]);
     let n = src.cols();
     let x0 = ctx.col_left;
-    let table_w = (ctx.col_w - STRIP_W).max(MIN_COL);
+    let cell_lh = ctx.s(CELL_LH);
+    let cell_pad_x = ctx.s(CELL_PAD_X);
+    let cell_pad_y = ctx.s(CELL_PAD_Y);
+    let min_col = ctx.s(MIN_COL);
+    let strip_w = ctx.s(STRIP_W);
+    let table_top = ctx.s(TABLE_TOP);
+    let controls_h = ctx.s(CONTROLS_H);
+    let button_w = ctx.s(BUTTON_W);
+    let widget_bottom = ctx.s(WIDGET_BOTTOM);
+    let table_w = (ctx.col_w - strip_w).max(min_col);
     let first_line = lines.start;
 
     // Measure every cell unwrapped to get the natural column widths.
     let mut disps: Vec<Vec<DisplayLine>> = Vec::with_capacity(src.rows.len());
-    let mut natural = vec![MIN_COL; n];
+    let mut natural = vec![min_col; n];
     for (r, row) in src.rows.iter().enumerate() {
         let mut drow = Vec::with_capacity(n);
         for c in 0..n {
@@ -758,12 +786,12 @@ fn build_table(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover
             };
             let disp = cell_display(text, cell_sel);
             let para = cell_para(ctx, &disp, r == 0, None);
-            natural[c] = natural[c].max(text_width(&para) + 2.0 * CELL_PAD_X);
+            natural[c] = natural[c].max(text_width(&para) + 2.0 * cell_pad_x);
             drow.push(disp);
         }
         disps.push(drow);
     }
-    let widths = column_widths(&natural, MIN_COL, table_w);
+    let widths = column_widths(&natural, min_col, table_w);
     let mut col_edges = Vec::with_capacity(n + 1);
     let mut x = x0;
     col_edges.push(x);
@@ -775,28 +803,28 @@ fn build_table(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover
     // Wrap each cell to its column and size each row to its tallest cell.
     let mut paras: Vec<Vec<Rc<WrappedText>>> = Vec::with_capacity(src.rows.len());
     let mut row_edges = Vec::with_capacity(src.rows.len() + 1);
-    let mut y = top + TABLE_TOP;
+    let mut y = top + table_top;
     row_edges.push(y);
     for (r, drow) in disps.iter().enumerate() {
         let mut prow = Vec::with_capacity(n);
-        let mut tallest = CELL_LH;
+        let mut tallest = cell_lh;
         for c in 0..n {
-            let wrap = (widths[c] - 2.0 * CELL_PAD_X).max(8.0);
+            let wrap = (widths[c] - 2.0 * cell_pad_x).max(8.0);
             let para = cell_para(ctx, &drow[c], r == 0, Some(wrap));
             tallest = tallest.max(para.height());
             prow.push(para);
         }
-        y += tallest + 2.0 * CELL_PAD_Y;
+        y += tallest + 2.0 * cell_pad_y;
         row_edges.push(y);
         paras.push(prow);
     }
-    let table_h = y - (top + TABLE_TOP);
+    let table_h = y - (top + table_top);
 
     let mut cells: Vec<Vec<TableCell>> = Vec::with_capacity(src.rows.len());
     for (r, prow) in paras.into_iter().enumerate() {
         let mut crow = Vec::with_capacity(n);
         for (c, para) in prow.into_iter().enumerate() {
-            let inner = widths[c] - 2.0 * CELL_PAD_X;
+            let inner = widths[c] - 2.0 * cell_pad_x;
             let tw = if para.row_count() == 1 {
                 text_width(&para)
             } else {
@@ -811,14 +839,14 @@ fn build_table(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover
                 src: src.rows[r][c].clone(),
                 disp: disps[r][c].clone(),
                 para,
-                x: col_edges[c] + CELL_PAD_X + off,
-                y: row_edges[r] + CELL_PAD_Y,
+                x: col_edges[c] + cell_pad_x + off,
+                y: row_edges[r] + cell_pad_y,
             });
         }
         cells.push(crow);
     }
 
-    let height = TABLE_TOP + table_h + CONTROLS_H + WIDGET_BOTTOM;
+    let height = table_top + table_h + controls_h + widget_bottom;
     let rect = Rect {
         x: x0,
         y: top,
@@ -827,7 +855,7 @@ fn build_table(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover
     };
     let frame = Rect {
         x: x0,
-        y: top + TABLE_TOP,
+        y: top + table_top,
         w: table_w,
         h: table_h,
     };
@@ -837,8 +865,9 @@ fn build_table(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover
     // Controls: a column at the right for rows and the header, a strip under
     // the table for columns and the add-row button.
     let mut buttons = Vec::new();
-    let strip_x = x0 + table_w + (STRIP_W - BUTTON_W) / 2.0;
-    let bottom_y = *row_edges.last().unwrap_or(&y) + 4.0;
+    let strip_x = x0 + table_w + (strip_w - button_w) / 2.0;
+    let bottom_y = *row_edges.last().unwrap_or(&y) + ctx.s(4.0);
+    let btn_font = ctx.s(13.0);
     if hovered {
         let add_col = Action::Table(first_line, TableOp::AddCol);
         buttons.push(button(
@@ -846,12 +875,12 @@ fn build_table(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover
             "+",
             Rect {
                 x: strip_x,
-                y: row_edges[0] + 3.0,
-                w: BUTTON_W,
-                h: BUTTON_W,
+                y: row_edges[0] + ctx.s(3.0),
+                w: button_w,
+                h: button_w,
             },
             add_col,
-            13.0,
+            btn_font,
         ));
         let add_row = Action::Table(first_line, TableOp::AddRow);
         buttons.push(button(
@@ -860,44 +889,44 @@ fn build_table(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover
             Rect {
                 x: strip_x,
                 y: bottom_y,
-                w: BUTTON_W,
-                h: BUTTON_W,
+                w: button_w,
+                h: button_w,
             },
             add_row,
-            13.0,
+            btn_font,
         ));
     }
     if let Some(r) = hover.and_then(|h| h.row) {
         if r >= 1 && r < src.rows.len() {
-            let cy = (row_edges[r] + row_edges[r + 1]) / 2.0 - BUTTON_W / 2.0;
+            let cy = (row_edges[r] + row_edges[r + 1]) / 2.0 - button_w / 2.0;
             buttons.push(button(
                 ctx,
                 "×",
                 Rect {
                     x: strip_x,
                     y: cy,
-                    w: BUTTON_W,
-                    h: BUTTON_W,
+                    w: button_w,
+                    h: button_w,
                 },
                 Action::Table(first_line, TableOp::DelRow(r)),
-                13.0,
+                btn_font,
             ));
         }
     }
     if let Some(c) = hover.and_then(|h| h.col) {
         if n > 1 && c < n {
-            let cx = (col_edges[c] + col_edges[c + 1]) / 2.0 - BUTTON_W / 2.0;
+            let cx = (col_edges[c] + col_edges[c + 1]) / 2.0 - button_w / 2.0;
             buttons.push(button(
                 ctx,
                 "×",
                 Rect {
                     x: cx,
                     y: bottom_y,
-                    w: BUTTON_W,
-                    h: BUTTON_W,
+                    w: button_w,
+                    h: button_w,
                 },
                 Action::Table(first_line, TableOp::DelCol(c)),
-                13.0,
+                btn_font,
             ));
         }
     }
@@ -928,6 +957,15 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
     let line = ctx.lines[lines.start].clone();
     let (alt, url) = image_line(ctx.content, &line).unwrap_or_default();
     let x0 = ctx.col_left;
+    let img_top = ctx.s(IMG_TOP);
+    let img_max_h = ctx.s(IMG_MAX_H);
+    let url_img_w = ctx.s(URL_IMG_W);
+    let url_img_h = ctx.s(URL_IMG_H);
+    let fallback_w = ctx.s(FALLBACK_W);
+    let fallback_h = ctx.s(FALLBACK_H);
+    let caption_size = ctx.s(CAPTION_SIZE);
+    let caption_lh = ctx.s(CAPTION_LH);
+    let widget_gap = ctx.s(WIDGET_GAP);
     let source = resolve_image(&url, ctx.base);
     let natural = match &source {
         Some(ImageSource::File(p)) => {
@@ -943,11 +981,12 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
     let mut labels = Vec::new();
     let (rect, source) = match (source, natural) {
         (Some(ImageSource::File(p)), Some(n)) => {
-            let (w, h) = image_size(n, ctx.col_w);
+            let scaled = (n.0 * ctx.scale, n.1 * ctx.scale);
+            let (w, h) = image_size_capped(scaled, ctx.col_w, img_max_h, url_img_w, url_img_h);
             (
                 Rect {
                     x: x0,
-                    y: top + IMG_TOP,
+                    y: top + img_top,
                     w,
                     h,
                 },
@@ -957,9 +996,9 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
         (Some(ImageSource::Url(u)), _) => (
             Rect {
                 x: x0,
-                y: top + IMG_TOP,
-                w: ctx.col_w.min(URL_IMG_W),
-                h: URL_IMG_H,
+                y: top + img_top,
+                w: ctx.col_w.min(url_img_w),
+                h: url_img_h,
             },
             Some(ImageSource::Url(u)),
         ),
@@ -971,24 +1010,25 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
             };
             let rect = Rect {
                 x: x0,
-                y: top + IMG_TOP,
-                w: ctx.col_w.min(FALLBACK_W),
-                h: FALLBACK_H,
+                y: top + img_top,
+                w: ctx.col_w.min(fallback_w),
+                h: fallback_h,
             };
             let text = format!("[image] {shown}");
+            let fb_lh = ctx.s(16.0);
             let para = shape_plain(
                 ctx,
                 &text,
                 ctx.body.clone(),
-                12.0,
-                16.0,
+                ctx.s(12.0),
+                fb_lh,
                 ctx.theme.muted,
                 None,
             );
             labels.push(Label {
                 para,
-                x: rect.x + 10.0,
-                y: rect.y + (FALLBACK_H - 16.0) / 2.0,
+                x: rect.x + ctx.s(10.0),
+                y: rect.y + (fallback_h - fb_lh) / 2.0,
             });
             (rect, None)
         }
@@ -999,19 +1039,20 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
             ctx,
             &alt,
             ctx.body.clone(),
-            CAPTION_SIZE,
-            CAPTION_LH,
+            caption_size,
+            caption_lh,
             ctx.theme.muted,
             Some(ctx.col_w),
         );
+        let gap = ctx.s(4.0);
         labels.push(Label {
             para,
             x: x0,
-            y: bottom + 4.0,
+            y: bottom + gap,
         });
-        bottom += 4.0 + CAPTION_LH;
+        bottom += gap + caption_lh;
     }
-    let height = bottom - top + WIDGET_GAP;
+    let height = bottom - top + widget_gap;
     Widget {
         kind: WidgetKind::Image,
         lines: lines.clone(),
@@ -1061,15 +1102,18 @@ fn build_card(ctx: &mut Ctx, lines: Range<usize>, top: f32, kind: WidgetKind) ->
 
     match crate::diagram_cache::get_or_render(dkind, &text, ctx.theme) {
         Ok(diagram) => {
-            let (w, h) = crate::diagram_cache::scale_diagram_size(diagram.size, ctx.col_w);
+            let scaled = (diagram.size.0 * ctx.scale, diagram.size.1 * ctx.scale);
+            let (w, h) = crate::diagram_cache::scale_diagram_size(scaled, ctx.col_w);
+            let card_top = ctx.s(CARD_TOP);
+            let widget_gap = ctx.s(WIDGET_GAP);
             let x = ctx.col_left + ((ctx.col_w - w) / 2.0).max(0.0);
             let rect = Rect {
                 x,
-                y: top + CARD_TOP,
+                y: top + card_top,
                 w,
                 h,
             };
-            let total_h = CARD_TOP + h + WIDGET_GAP;
+            let total_h = card_top + h + widget_gap;
             Widget {
                 kind,
                 lines: lines.clone(),
@@ -1130,13 +1174,20 @@ fn build_error_card(
         source.to_string()
     };
     let x0 = ctx.col_left;
-    let inner = ctx.col_w - 2.0 * CARD_PAD;
+    let card_top = ctx.s(CARD_TOP);
+    let card_pad = ctx.s(CARD_PAD);
+    let card_label_lh = ctx.s(CARD_LABEL_LH);
+    let caption_size = ctx.s(CAPTION_SIZE);
+    let code_size = ctx.s(CODE_SIZE);
+    let code_lh = ctx.s(CODE_LH);
+    let widget_gap = ctx.s(WIDGET_GAP);
+    let inner = ctx.col_w - 2.0 * card_pad;
     let label_para = shape_plain(
         ctx,
         &label,
         ctx.body.clone(),
-        CAPTION_SIZE,
-        CARD_LABEL_LH,
+        caption_size,
+        card_label_lh,
         ctx.theme.danger,
         Some(inner),
     );
@@ -1144,14 +1195,14 @@ fn build_error_card(
         ctx,
         &shown,
         ctx.mono.clone(),
-        CODE_SIZE,
-        CODE_LH,
+        code_size,
+        code_lh,
         ctx.theme.code,
         Some(inner),
     );
-    let rect_y = top + CARD_TOP;
-    let code_y = rect_y + 10.0 + CARD_LABEL_LH + 6.0;
-    let rect_h = code_y + code.height() + 12.0 - rect_y;
+    let rect_y = top + card_top;
+    let code_y = rect_y + ctx.s(10.0) + card_label_lh + ctx.s(6.0);
+    let rect_h = code_y + code.height() + ctx.s(12.0) - rect_y;
     let rect = Rect {
         x: x0,
         y: rect_y,
@@ -1165,7 +1216,7 @@ fn build_error_card(
             x: x0,
             y: top,
             w: ctx.col_w,
-            h: CARD_TOP + rect_h + WIDGET_GAP,
+            h: card_top + rect_h + widget_gap,
         },
         enter: ctx.lines[lines.start].range.start,
         body: Body::Card {
@@ -1173,12 +1224,12 @@ fn build_error_card(
             labels: vec![
                 Label {
                     para: label_para,
-                    x: x0 + CARD_PAD,
-                    y: rect_y + 10.0,
+                    x: x0 + card_pad,
+                    y: rect_y + ctx.s(10.0),
                 },
                 Label {
                     para: code,
-                    x: x0 + CARD_PAD,
+                    x: x0 + card_pad,
                     y: code_y,
                 },
             ],
@@ -1202,7 +1253,7 @@ fn build_chart(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
             x: rect.x,
             y: top,
             w: rect.w,
-            h: rect.h + WIDGET_GAP,
+            h: rect.h + ctx.s(WIDGET_GAP),
         },
         enter: ctx.lines[lines.start].range.start,
         body: Body::Chart { rect, src },
@@ -1226,38 +1277,43 @@ fn build_chart(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
 pub fn copy_button(ctx: &mut Ctx, line: usize, top: f32) -> Button {
     let copied = ctx.copied == Some(line);
     let label = if copied { "Copied" } else { "Copy" };
+    let caption_size = ctx.s(CAPTION_SIZE);
+    let caption_lh = ctx.s(CAPTION_LH);
+    let btn_h = ctx.s(FENCE_BUTTON_H);
     let para = shape_plain(
         ctx,
         label,
         ctx.body.clone(),
-        CAPTION_SIZE,
-        CAPTION_LH,
+        caption_size,
+        caption_lh,
         ctx.theme.muted,
         None,
     );
-    const GLYPH: f32 = 12.0;
-    let w = text_width(&para) + 16.0 + GLYPH + 4.0;
-    let right = ctx.col_left + ctx.col_w - 8.0;
+    let glyph = ctx.s(12.0);
+    let pad_x = ctx.s(8.0);
+    let gap = ctx.s(4.0);
+    let w = text_width(&para) + 2.0 * pad_x + glyph + gap;
+    let right = ctx.col_left + ctx.col_w - pad_x;
     let rect = Rect {
         x: right - w,
-        y: top + 3.0,
+        y: top + ctx.s(3.0),
         w,
-        h: FENCE_BUTTON_H,
+        h: btn_h,
     };
     Button {
         rect,
         label: para,
         at: (
-            rect.x + 8.0 + GLYPH + 4.0,
-            rect.y + (FENCE_BUTTON_H - CAPTION_LH) / 2.0,
+            rect.x + pad_x + glyph + gap,
+            rect.y + (btn_h - caption_lh) / 2.0,
         ),
         action: Action::CopyCode(line),
         icon: Some(if copied { "tick02" } else { "copy01" }),
         icon_rect: Rect {
-            x: rect.x + 8.0,
-            y: rect.y + (FENCE_BUTTON_H - GLYPH) / 2.0,
-            w: GLYPH,
-            h: GLYPH,
+            x: rect.x + pad_x,
+            y: rect.y + (btn_h - glyph) / 2.0,
+            w: glyph,
+            h: glyph,
         },
         icon_only: false,
     }

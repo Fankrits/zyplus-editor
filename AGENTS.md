@@ -65,7 +65,7 @@ swiftc -O tools/winid.swift -o winid # Build window-id helper for E2E screenshot
 
 ## Debug Scripted-Input Runner (`ZYPLUS_TEST_SCRIPT`)
 
-Debug builds execute commands from `ZYPLUS_TEST_SCRIPT=/path/to/script.txt` after startup (compiled out of release builds; to profile optimized timing with the runner enabled, build with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --release`). See `src/test_script.rs` for the full command list (`type`, `key`, `click`, `scroll`, `wait`, `shot`, `dump`, `dumpclip`, `state`, `focus`, `rich-action`, `click-row`, `menu`, `menu-run`, `settings`, `dialog`, `update`, `fullscreen`, `quit`).
+Debug builds execute commands from `ZYPLUS_TEST_SCRIPT=/path/to/script.txt` after startup (compiled out of release builds; to profile optimized timing with the runner enabled, build with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --release`). See `src/test_script.rs` for the full command list (`type`, `key`, `click`, `scroll`, `wait`, `shot`, `dump`, `dumpclip`, `state`, `focus`, `rich-action`, `click-row`, `menu`, `menu-run`, `settings`, `dialog`, `update`, `fullscreen`, `zoom`, `quit`).
 
 Key limitations of the runner:
 - `click` dispatches directly to the editor view handlers (`on_mouse_down`, etc.) and skips hit-testing; it cannot reach overlay widgets, dialogs, or context menus. Use `rich-action <name>`, `menu ...`, `menu-run <label>`, `settings <section>`, `dialog ...`, `click-row <path>`, `focus <target>`, and `key ...` instead.

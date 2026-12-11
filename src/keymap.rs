@@ -14,6 +14,7 @@ use crate::{
     OpenFolder, PrevTab, Quit, Replace, Save, Settings, Shortcuts, ToggleMode, ToggleSidebar,
     TreeDelete, TreeDown, TreeFirst, TreeLast, TreeLeft, TreePageDown, TreePageUp, TreeRename,
     TreeRight, TreeSelectAll, TreeSelectDown, TreeSelectFocused, TreeSelectUp, TreeToggle, TreeUp,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Prefixes `rest` with the platform's primary shortcut modifier: `cmd-` on
@@ -63,6 +64,10 @@ pub fn app_bindings(os: Os) -> Vec<KeyBinding> {
         KeyBinding::new(&primary(os, "/"), Shortcuts, z),
         KeyBinding::new(&primary(os, "shift-c"), CopyMarkdown, z),
         KeyBinding::new(&primary(os, "alt-c"), CopyPath, z),
+        KeyBinding::new(&primary(os, "="), ZoomIn, z),
+        KeyBinding::new(&primary(os, "+"), ZoomIn, z),
+        KeyBinding::new(&primary(os, "-"), ZoomOut, z),
+        KeyBinding::new(&primary(os, "0"), ZoomReset, z),
     ]);
 
     if os == Os::Mac {
@@ -315,6 +320,9 @@ const SHORTCUT_GROUPS_MAC: [ShortcutGroup; 4] = [
         &[
             ("Toggle sidebar", &["⌘", "B"]),
             ("Toggle rich / plain text", &["⌘", "E"]),
+            ("Zoom in", &["⌘", "="]),
+            ("Zoom out", &["⌘", "-"]),
+            ("Actual size", &["⌘", "0"]),
             ("Settings", &["⌘", ","]),
             ("Keyboard shortcuts", &["⌘", "/"]),
         ],
@@ -357,6 +365,9 @@ const SHORTCUT_GROUPS_NON_MAC: [ShortcutGroup; 4] = [
         &[
             ("Toggle sidebar", &["Ctrl", "B"]),
             ("Toggle rich / plain text", &["Ctrl", "E"]),
+            ("Zoom in", &["Ctrl", "="]),
+            ("Zoom out", &["Ctrl", "-"]),
+            ("Actual size", &["Ctrl", "0"]),
             ("Settings", &["Ctrl", ","]),
             ("Keyboard shortcuts", &["Ctrl", "/"]),
         ],
@@ -440,6 +451,10 @@ mod tests {
             ("cmd-/", Some("Zyplus"), "zyplus::Shortcuts"),
             ("cmd-shift-c", Some("Zyplus"), "zyplus::CopyMarkdown"),
             ("cmd-alt-c", Some("Zyplus"), "zyplus::CopyPath"),
+            ("cmd-=", Some("Zyplus"), "zyplus::ZoomIn"),
+            ("cmd-+", Some("Zyplus"), "zyplus::ZoomIn"),
+            ("cmd--", Some("Zyplus"), "zyplus::ZoomOut"),
+            ("cmd-0", Some("Zyplus"), "zyplus::ZoomReset"),
             ("cmd-alt-right", Some("Zyplus"), "zyplus::NextTab"),
             ("cmd-alt-left", Some("Zyplus"), "zyplus::PrevTab"),
             ("cmd-shift-]", Some("Zyplus"), "zyplus::NextTab"),

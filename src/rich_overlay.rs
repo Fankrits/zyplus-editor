@@ -1580,15 +1580,16 @@ impl RichEditor {
         let mut out = Vec::new();
 
         if self.content.is_empty() && self.marked.is_none() {
-            let col_w = (self.view_width - 2.0 * SIDE_PAD).clamp(120.0, COLUMN_MAX);
+            let m = self.metrics();
+            let col_w = (self.view_width - 2.0 * m.side_pad()).clamp(120.0, m.column_max());
             let col_left = ((self.view_width - col_w) / 2.0).max(0.0);
             out.push(
                 div()
                     .absolute()
                     .left(px(col_left))
-                    .top(px(TOP_PAD))
-                    .text_size(px(BODY_SIZE))
-                    .line_height(px(BODY_LH))
+                    .top(px(m.top_pad()))
+                    .text_size(px(m.body()))
+                    .line_height(px(m.body_lh()))
                     .text_color(t.muted)
                     .child("Start writing…")
                     .into_any_element(),
