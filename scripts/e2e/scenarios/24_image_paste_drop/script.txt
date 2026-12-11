@@ -1,0 +1,12 @@
+type Hello images
+paste-image {ws}/drop_src/photo (1).png
+dump {out}/dump_pasted.txt
+rich-action image-width 240
+dump {out}/dump_width.txt
+drop-files "{ws}/drop_src/photo (1).png"
+rich-action image-width 320
+dump {out}/dump_dropped_width.txt
+rich-action image-width reset
+state {out}/state.txt
+dump {out}/dump_final.txt
+quit

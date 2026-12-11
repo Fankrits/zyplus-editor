@@ -1,0 +1,47 @@
+{
+  "description": "Rich editor image paste, external drop, and width suffix edit",
+  "fixtures": [
+    {"src": "empty.md", "dst": "notes/rich.md"},
+    {"src": "sample.png", "dst": "drop_src/photo (1).png"}
+  ],
+  "checks": [
+    {
+      "type": "state_equals",
+      "file": "state.txt",
+      "expected": {"mode": "rich", "dirty": "true"}
+    },
+    {
+      "type": "dir_exists",
+      "path": "{ws}/notes/assets"
+    },
+    {
+      "type": "file_exists",
+      "path": "{ws}/notes/assets/photo (1).png"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_pasted.txt",
+      "substr": "![image](assets/image-"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_width.txt",
+      "substr": "![image|240](assets/image-"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_dropped_width.txt",
+      "substr": "![image|320](assets/photo%20%281%29.png)"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_final.txt",
+      "substr": "![image](assets/photo%20%281%29.png)"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump_final.txt",
+      "substr": "![image|240](assets/image-"
+    }
+  ]
+}

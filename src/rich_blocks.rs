@@ -158,7 +158,8 @@ pub enum ImageSource {
 }
 
 /// A local path is relative to the markdown file; remote URLs are handed to
-/// gpui; data URLs and missing files give `None` (the alt-text box is drawn).
+/// gpui; `file://` URLs and percent-encoded paths are decoded via `os`;
+/// data URLs and missing files give `None` (the alt-text box is drawn).
 pub fn resolve_image(url: &str, base: Option<&Path>) -> Option<ImageSource> {
     if url.starts_with("http://") || url.starts_with("https://") {
         return Some(ImageSource::Url(url.to_string()));
@@ -166,8 +167,12 @@ pub fn resolve_image(url: &str, base: Option<&Path>) -> Option<ImageSource> {
     if url.is_empty() || url.starts_with("data:") {
         return None;
     }
+    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("file:") {
+        let path = PathBuf::from(crate::os::file_url_to_path(url)?);
+        return path.exists().then_some(ImageSource::File(path));
+    }
     let trimmed = url.split(['#', '?']).next().unwrap_or(url);
-    let decoded = trimmed.replace("%20", " ");
+    let decoded = crate::os::percent_decode(trimmed)?;
     let path = Path::new(&decoded);
     let path = if path.is_absolute() {
         path.to_path_buf()
@@ -191,6 +196,48 @@ pub fn image_size(natural: (f32, f32), col_w: f32) -> (f32, f32) {
         w = h * nw / nh;
     }
     (w, h)
+}
+
+/// Display size of an image widget, honoring a live drag override or an explicit
+/// `|W` / `|WxH` suffix (without `IMG_MAX_H` cap), or falling back to
+/// [`image_size`] when no explicit size is given.
+pub fn image_display_size(
+    natural: Option<(f32, f32)>,
+    explicit: Option<crate::rich_images::ImageSizeSpec>,
+    override_w: Option<f32>,
+    col_w: f32,
+) -> (f32, f32) {
+    let known = natural.filter(|&(nw, nh)| nw > 0.0 && nh > 0.0);
+    if let Some(ow) = override_w {
+        let w = ow.clamp(
+            crate::rich_images::MIN_IMAGE_WIDTH,
+            col_w.max(crate::rich_images::MIN_IMAGE_WIDTH),
+        );
+        let h = if let Some((nw, nh)) = known {
+            w * nh / nw
+        } else if let Some(spec) = explicit {
+            let eh = spec.height.map(|h| h as f32).unwrap_or(URL_IMG_H);
+            w * eh / (spec.width as f32).max(1.0)
+        } else {
+            w * URL_IMG_H / URL_IMG_W
+        };
+        return (w, h.max(16.0));
+    }
+    if let Some(spec) = explicit {
+        let w = (spec.width as f32).min(col_w).max(1.0);
+        let h = if let Some((nw, nh)) = known {
+            w * nh / nw
+        } else if let Some(eh) = spec.height {
+            (eh as f32) * (w / (spec.width as f32).max(1.0))
+        } else {
+            w * URL_IMG_H / URL_IMG_W
+        };
+        return (w, h.max(1.0));
+    }
+    match known {
+        Some(n) => image_size(n, col_w),
+        None => (col_w.min(URL_IMG_W), URL_IMG_H),
+    }
 }
 
 // ---------------------------------------------------------------- table model
@@ -378,6 +425,9 @@ pub enum Body {
         source: Option<ImageSource>,
         labels: Vec<Label>,
         alt: String,
+        handle: Option<Rect>,
+        show_handle: bool,
+        dragging: bool,
     },
     Card {
         rect: Rect,
@@ -477,6 +527,8 @@ pub struct BlockState {
     pub hover: Option<Hover>,
     /// The fence copied last and when; shows "Copied" for about a second.
     pub copied: Option<(usize, std::time::Instant)>,
+    /// Active drag state while resizing an image widget.
+    pub image_resize: Option<crate::rich_images::ImageResizeDrag>,
 }
 
 impl Default for BlockState {
@@ -489,6 +541,7 @@ impl Default for BlockState {
             dims: HashMap::new(),
             hover: None,
             copied: None,
+            image_resize: None,
         }
     }
 }
@@ -515,6 +568,7 @@ pub struct Ctx<'a> {
     /// First line of the code fence whose copy button shows "Copied".
     pub copied: Option<usize>,
     pub selection: Range<usize>,
+    pub image_resize: Option<crate::rich_images::ImageResizeDrag>,
 }
 
 fn text_width(p: &WrappedText) -> f32 {
@@ -641,7 +695,7 @@ pub fn build(ctx: &mut Ctx, kind: WidgetKind, lines: Range<usize>, top: f32) -> 
     let hover = ctx.hover.filter(|h| h.line == lines.start);
     match kind {
         WidgetKind::Table => build_table(ctx, lines, top, hover),
-        WidgetKind::Image => build_image(ctx, lines, top),
+        WidgetKind::Image => build_image(ctx, lines, top, hover),
         WidgetKind::Chart => build_chart(ctx, lines, top),
         WidgetKind::Mermaid => build_card(ctx, lines, top, WidgetKind::Mermaid),
         WidgetKind::Math => build_card(ctx, lines, top, WidgetKind::Math),
@@ -884,9 +938,11 @@ fn build_table(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover
     }
 }
 
-fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
+fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32, hover: Option<Hover>) -> Widget {
     let line = ctx.lines[lines.start].clone();
-    let (alt, url) = image_line(ctx.content, &line).unwrap_or_default();
+    let (raw_alt, url) = image_line(ctx.content, &line).unwrap_or_default();
+    let (clean_alt, size_spec) = crate::rich_images::parse_image_alt(&raw_alt);
+    let clean_alt = clean_alt.to_string();
     let x0 = ctx.col_left;
     let source = resolve_image(&url, ctx.base);
     let natural = match &source {
@@ -900,10 +956,12 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
         }
         _ => None,
     };
+    let active_drag = ctx.image_resize.filter(|d| d.line == lines.start);
+    let override_w = active_drag.map(|d| d.current_w);
     let mut labels = Vec::new();
-    let (rect, source) = match (source, natural) {
-        (Some(ImageSource::File(p)), Some(n)) => {
-            let (w, h) = image_size(n, ctx.col_w);
+    let (rect, source) = match source {
+        Some(src) => {
+            let (w, h) = image_display_size(natural, size_spec, override_w, ctx.col_w);
             (
                 Rect {
                     x: x0,
@@ -911,23 +969,14 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
                     w,
                     h,
                 },
-                Some(ImageSource::File(p)),
+                Some(src),
             )
         }
-        (Some(ImageSource::Url(u)), _) => (
-            Rect {
-                x: x0,
-                y: top + IMG_TOP,
-                w: ctx.col_w.min(URL_IMG_W),
-                h: URL_IMG_H,
-            },
-            Some(ImageSource::Url(u)),
-        ),
-        _ => {
-            let shown = if alt.is_empty() {
+        None => {
+            let shown = if clean_alt.is_empty() {
                 url.clone()
             } else {
-                alt.clone()
+                clean_alt.clone()
             };
             let rect = Rect {
                 x: x0,
@@ -954,10 +1003,10 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
         }
     };
     let mut bottom = rect.y + rect.h;
-    if source.is_some() && !alt.is_empty() {
+    if source.is_some() && !clean_alt.is_empty() {
         let para = shape_plain(
             ctx,
-            &alt,
+            &clean_alt,
             ctx.body.clone(),
             CAPTION_SIZE,
             CAPTION_LH,
@@ -971,6 +1020,10 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
         });
         bottom += 4.0 + CAPTION_LH;
     }
+    let handle = source
+        .is_some()
+        .then(|| crate::rich_images::resize_handle_rect(rect));
+    let show_handle = handle.is_some() && (hover.is_some() || active_drag.is_some());
     let height = bottom - top + WIDGET_GAP;
     Widget {
         kind: WidgetKind::Image,
@@ -986,7 +1039,10 @@ fn build_image(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
             rect,
             source,
             labels,
-            alt: alt.clone(),
+            alt: clean_alt,
+            handle,
+            show_handle,
+            dragging: active_drag.is_some(),
         },
         buttons: Vec::new(),
     }
@@ -1355,8 +1411,8 @@ pub fn paint_widget(
     }
 }
 
-/// The controls of a widget whose body is an embedded element (a chart), drawn
-/// over it.
+/// The controls of a widget whose body is an embedded element (a chart,
+/// diagram, or hovered image resize handle), drawn over it.
 pub fn paint_embed_buttons(
     w: &Widget,
     bounds: Bounds<Pixels>,
@@ -1364,6 +1420,16 @@ pub fn paint_embed_buttons(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if let Body::Image {
+        handle: Some(handle),
+        show_handle: true,
+        dragging,
+        ..
+    } = &w.body
+    {
+        crate::rich_images::paint_resize_handle(*handle, *dragging, bounds, t, window);
+        return;
+    }
     if !matches!(w.body, Body::Chart { .. } | Body::Diagram { .. }) {
         return;
     }
@@ -1689,6 +1755,84 @@ mod tests {
         let (w, h) = image_size((400.0, 2000.0), 760.0);
         assert_eq!(h, IMG_MAX_H);
         assert!((w - 112.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn image_display_size_honors_explicit_width_and_skips_max_h_cap() {
+        use crate::rich_images::ImageSizeSpec;
+        // Tall image without explicit size hits IMG_MAX_H; with |400 it keeps natural height.
+        assert_eq!(
+            image_display_size(
+                Some((400.0, 2000.0)),
+                Some(ImageSizeSpec {
+                    width: 400,
+                    height: None
+                }),
+                None,
+                760.0
+            ),
+            (400.0, 2000.0)
+        );
+        // Explicit width scales proportionally and caps to col_w.
+        assert_eq!(
+            image_display_size(
+                Some((100.0, 50.0)),
+                Some(ImageSizeSpec {
+                    width: 300,
+                    height: None
+                }),
+                None,
+                760.0
+            ),
+            (300.0, 150.0)
+        );
+        assert_eq!(
+            image_display_size(
+                Some((800.0, 400.0)),
+                Some(ImageSizeSpec {
+                    width: 900,
+                    height: None
+                }),
+                None,
+                760.0
+            ),
+            (760.0, 380.0)
+        );
+        // Live drag override keeps aspect ratio and clamps to [32, col_w].
+        assert_eq!(
+            image_display_size(Some((800.0, 400.0)), None, Some(10.0), 760.0),
+            (32.0, 16.0)
+        );
+    }
+
+    #[test]
+    fn resolve_image_decodes_percent_escapes_and_file_urls() {
+        let dir =
+            std::env::temp_dir().join(format!("zyplus-resolve-img-test-{}", std::process::id()));
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let pic = assets.join("my pic (1)#2.png");
+        std::fs::write(&pic, b"PNG").unwrap();
+        let doc = dir.join("note.md");
+        std::fs::write(&doc, "").unwrap();
+
+        assert_eq!(
+            resolve_image("assets/my%20pic%20%281%29%232.png", Some(&doc)),
+            Some(ImageSource::File(pic.clone()))
+        );
+        assert_eq!(
+            resolve_image("assets/my%20pic%20%281%29%232.png?v=1#top", Some(&doc)),
+            Some(ImageSource::File(pic.clone()))
+        );
+        let file_url = format!(
+            "file://{}",
+            pic.to_string_lossy()
+                .replace(' ', "%20")
+                .replace('#', "%23")
+        );
+        assert_eq!(resolve_image(&file_url, None), Some(ImageSource::File(pic)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

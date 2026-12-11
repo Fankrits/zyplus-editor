@@ -30,8 +30,10 @@
 //! state <file>              writes key=value lines: path, mode, focus, rich state
 //! echo <text>               logs a marker line
 //! focus <editor|query|replace|tree>  moves keyboard focus (find bar fields, sidebar tree)
-//! rich-action <name>        runs a rich overlay command (bold, slash-N, etc.)
+//! rich-action <name>        runs a rich overlay command (bold, slash-N, image-width <n>, etc.)
 //! image-path <path>         applies an image path to the active rich editor
+//! paste-image <path>        puts an image file on the rich editor's paste path
+//! drop-files <path>...      drops external file paths onto the active rich editor
 //! click-row <path> [shift|cmd]  a click on a sidebar row (select, then open or toggle); shift extends, cmd toggles
 //! drop-rows <folder>|<slot|into>|<path>|...  drops sidebar rows on a folder at a slot among its entries (a move or a reorder)
 //! menu-run <label>          runs an item of the open context menu (disabled items do nothing)
@@ -113,6 +115,10 @@ enum Cmd {
     RichAction(String),
     /// Replaces the active image url or inserts an image with the given path.
     ImagePath(String),
+    /// Reads an image file and runs the rich editor's clipboard-image paste path.
+    PasteImage(String),
+    /// Drops one or more external paths onto the active rich editor.
+    DropFiles(Vec<String>),
     /// Opens a context menu by name (`actions`, `tab <path>`, `row <path>`).
     Menu(String),
     ClickRow(String),
@@ -206,6 +212,16 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
             "focus" => Cmd::Focus(rest.trim().to_string()),
             "rich-action" => Cmd::RichAction(rest.trim().to_string()),
             "image-path" => Cmd::ImagePath(rest.trim().to_string()),
+            "paste-image" => Cmd::PasteImage(rest.trim().to_string()),
+            "drop-files" => {
+                let paths = split_script_args(rest);
+                if paths.is_empty() {
+                    return Err(format!(
+                        "line {line_no}: drop-files takes at least one path"
+                    ));
+                }
+                Cmd::DropFiles(paths)
+            }
             "menu" => Cmd::Menu(rest.trim().to_string()),
             "click-row" => Cmd::ClickRow(rest.trim().to_string()),
             "drop-rows" => Cmd::DropRows(rest.trim().to_string()),
@@ -227,6 +243,44 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
 /// `\n` and `\t` escapes, so a script can type multi-line text on one line.
 fn unescape(s: &str) -> String {
     s.replace("\\n", "\n").replace("\\t", "\t")
+}
+
+/// Splits space-separated arguments while respecting `"..."` and `'...'` quotes.
+fn split_script_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                in_token = true;
+            }
+            Some(_) => {
+                cur.push(ch);
+                in_token = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    out.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
 }
 
 /// Starts the script if `ZYPLUS_TEST_SCRIPT` is set. Called once, after the
@@ -473,7 +527,11 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
                     .and_then(|root| root.read(cx).test_rich());
                 if let Some(rich) = rich {
                     rich.update(cx, |editor, cx| {
-                        if !editor.overlay_action(&name, window, cx) {
+                        if let Some(arg) = name.strip_prefix("image-width ") {
+                            if !editor.test_set_image_width(arg, cx) {
+                                eprintln!("[script] bad image-width action {name:?}");
+                            }
+                        } else if !editor.overlay_action(&name, window, cx) {
                             eprintln!("[script] unknown rich action {name:?}");
                         }
                     });
@@ -490,6 +548,46 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
                 if let Some(rich) = rich {
                     rich.update(cx, |editor, cx| {
                         editor.apply_image_path(&path, cx);
+                    });
+                }
+            });
+        }
+        Cmd::PasteImage(path_str) => {
+            let path = std::path::PathBuf::from(path_str);
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let format = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .and_then(crate::rich_images::image_format_from_ext)
+                        .unwrap_or(gpui::ImageFormat::Png);
+                    let item = ClipboardItem::new_image(&gpui::Image::from_bytes(format, bytes));
+                    let _ = cx.update_window(handle.into(), |view, _window, cx| {
+                        let rich = view
+                            .downcast::<Zyplus>()
+                            .ok()
+                            .and_then(|root| root.read(cx).test_rich());
+                        if let Some(rich) = rich {
+                            rich.update(cx, |editor, cx| {
+                                editor.try_paste_clipboard_image(&item, cx);
+                            });
+                        }
+                    });
+                }
+                Err(err) => eprintln!("[script] paste-image cannot read {}: {err}", path.display()),
+            }
+        }
+        Cmd::DropFiles(paths) => {
+            let paths: Vec<std::path::PathBuf> =
+                paths.iter().map(std::path::PathBuf::from).collect();
+            let _ = cx.update_window(handle.into(), |view, _window, cx| {
+                let rich = view
+                    .downcast::<Zyplus>()
+                    .ok()
+                    .and_then(|root| root.read(cx).test_rich());
+                if let Some(rich) = rich {
+                    rich.update(cx, |editor, cx| {
+                        editor.drop_image_files(&paths, None, cx);
                     });
                 }
             });
@@ -1013,6 +1111,12 @@ impl Zyplus {
             self.error
                 .as_ref()
                 .map_or(String::new(), |e| e.to_string().replace('\n', " "))
+        ));
+        out.push_str(&format!(
+            "notice={}\n",
+            self.notice
+                .as_ref()
+                .map_or(String::new(), |n| n.to_string().replace('\n', " "))
         ));
         out.push_str(&format!(
             "focus_on_shell={}\n",
