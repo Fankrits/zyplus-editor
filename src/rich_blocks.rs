@@ -203,6 +203,8 @@ pub struct SrcTable {
     /// `aligns.len()` cells; a cell is the trimmed source range of its text
     /// (empty, at the end of its line, when the row is short).
     pub rows: Vec<Vec<Range<usize>>>,
+    /// Untrimmed pipe-delimited cell spans corresponding to `rows`.
+    pub raw_rows: Vec<Vec<Range<usize>>>,
 }
 
 impl SrcTable {
@@ -215,35 +217,47 @@ impl SrcTable {
 pub fn parse_table(content: &str, lines: &[Line]) -> SrcTable {
     let delim = lines.get(1).map(|l| &content[l.range.clone()]);
     let mut aligns = delim.and_then(rich_ops::delim_aligns).unwrap_or_default();
-    let mut raw: Vec<(Vec<Range<usize>>, usize)> = Vec::new();
+    let mut raw: Vec<(Vec<Range<usize>>, Vec<Range<usize>>, usize)> = Vec::new();
     for (k, line) in lines.iter().enumerate() {
         if k == 1 {
             continue;
         }
         let text = &content[line.range.clone()];
         let base = line.range.start;
-        let cells = rich_ops::cell_spans_rel(text)
+        let spans = rich_ops::cell_spans_rel(text);
+        let raw_cells = spans.iter().map(|&(a, b)| base + a..base + b).collect();
+        let cells = spans
             .into_iter()
             .map(|sp| {
                 let (a, b) = rich_ops::trim_span(text, sp);
                 base + a..base + b
             })
             .collect();
-        raw.push((cells, line.range.end));
+        raw.push((cells, raw_cells, line.range.end));
     }
     let n = aligns
         .len()
-        .max(raw.iter().map(|(cells, _)| cells.len()).max().unwrap_or(0))
+        .max(
+            raw.iter()
+                .map(|(cells, _, _)| cells.len())
+                .max()
+                .unwrap_or(0),
+        )
         .max(1);
     aligns.resize(n, Align::Default);
-    let rows = raw
-        .into_iter()
-        .map(|(mut cells, end)| {
-            cells.resize(n, end..end);
-            cells
-        })
-        .collect();
-    SrcTable { aligns, rows }
+    let mut rows = Vec::with_capacity(raw.len());
+    let mut raw_rows = Vec::with_capacity(raw.len());
+    for (mut cells, mut raw_cells, end) in raw {
+        cells.resize(n, end..end);
+        raw_cells.resize(n, end..end);
+        rows.push(cells);
+        raw_rows.push(raw_cells);
+    }
+    SrcTable {
+        aligns,
+        rows,
+        raw_rows,
+    }
 }
 
 /// The (row, column) of the cell whose source range holds `offset`.
@@ -269,19 +283,40 @@ pub enum TableOp {
     DelRow(usize),
     /// Column `c`.
     DelCol(usize),
+    /// Set alignment of column `c`.
+    Align(usize, Align),
+    /// Insert an empty row above or below row `r`.
+    InsertRow { r: usize, below: bool },
+    /// Insert an empty column left or right of column `c`.
+    InsertCol { c: usize, right: bool },
+    /// Move body row `r` (`r >= 1`) by `delta`.
+    MoveRow(usize, isize),
+    /// Move column `c` by `delta`.
+    MoveCol(usize, isize),
 }
 
 /// The `rich_ops` edit for a table command. The caret is put in the cell the
 /// command works on, because `rich_ops` finds the table from the caret.
 pub fn table_op_edit(content: &str, t: &SrcTable, op: TableOp) -> Option<Edit> {
     let last_row = t.rows.len().checked_sub(1)?;
+    let cols = t.cols();
     let (r, c) = match op {
         TableOp::AddRow => (last_row, 0),
-        TableOp::AddCol => (0, t.cols().checked_sub(1)?),
+        TableOp::AddCol => (0, cols.checked_sub(1)?),
         TableOp::DelRow(r) if r >= 1 && r <= last_row => (r, 0),
         TableOp::DelRow(_) => return None,
-        TableOp::DelCol(c) if c < t.cols() => (0, c),
+        TableOp::DelCol(c) if c < cols => (0, c),
         TableOp::DelCol(_) => return None,
+        TableOp::Align(c, _) if c < cols => (0, c),
+        TableOp::Align(_, _) => return None,
+        TableOp::InsertRow { r, .. } if r <= last_row => (r, 0),
+        TableOp::InsertRow { .. } => return None,
+        TableOp::InsertCol { c, .. } if c < cols => (0, c),
+        TableOp::InsertCol { .. } => return None,
+        TableOp::MoveRow(r, _) if r >= 1 && r <= last_row => (r, 0),
+        TableOp::MoveRow(_, _) => return None,
+        TableOp::MoveCol(c, _) if c < cols => (0, c),
+        TableOp::MoveCol(_, _) => return None,
     };
     let at = t.rows.get(r)?.get(c)?.start;
     let sel = at..at;
@@ -290,6 +325,11 @@ pub fn table_op_edit(content: &str, t: &SrcTable, op: TableOp) -> Option<Edit> {
         TableOp::AddCol => rich_ops::table_add_col(content, sel),
         TableOp::DelRow(_) => rich_ops::table_delete_row(content, sel),
         TableOp::DelCol(_) => rich_ops::table_delete_col(content, sel),
+        TableOp::Align(_, align) => rich_ops::table_set_align(content, sel, align),
+        TableOp::InsertRow { below, .. } => rich_ops::table_insert_row(content, sel, !below),
+        TableOp::InsertCol { right, .. } => rich_ops::table_insert_col(content, sel, !right),
+        TableOp::MoveRow(_, delta) => rich_ops::table_move_row(content, sel, delta),
+        TableOp::MoveCol(_, delta) => rich_ops::table_move_col(content, sel, delta),
     }
 }
 
@@ -1594,6 +1634,83 @@ mod tests {
         assert!(out.starts_with("| a"), "{out:?}");
         let e = table_op_edit(src, &t, TableOp::AddCol).unwrap();
         assert_eq!(e.apply(src).lines().next().unwrap().matches('|').count(), 4);
+    }
+
+    #[test]
+    fn table_op_align_insert_and_move_commands() {
+        let src = "| a | b |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let (m, blocks, _) = lines_of(src);
+        let block = blocks.iter().find(|b| b.kind == BlockKind::Table).unwrap();
+        let t = parse_table(src, &m.lines[block.lines.clone()]);
+
+        // Align
+        let aligned = table_op_edit(src, &t, TableOp::Align(1, Align::Right))
+            .unwrap()
+            .apply(src);
+        assert!(
+            aligned.lines().nth(1).unwrap().ends_with(": |"),
+            "{aligned}"
+        );
+        assert!(table_op_edit(src, &t, TableOp::Align(5, Align::Left)).is_none());
+
+        // InsertRow above/below
+        assert!(table_op_edit(src, &t, TableOp::InsertRow { r: 0, below: false }).is_none());
+        let above = table_op_edit(src, &t, TableOp::InsertRow { r: 1, below: false })
+            .unwrap()
+            .apply(src);
+        assert_eq!(above.lines().count(), 5);
+        assert!(above
+            .lines()
+            .nth(2)
+            .unwrap()
+            .replace('|', "")
+            .trim()
+            .is_empty());
+        let below = table_op_edit(src, &t, TableOp::InsertRow { r: 0, below: true })
+            .unwrap()
+            .apply(src);
+        assert_eq!(below.lines().count(), 5);
+        assert!(below
+            .lines()
+            .nth(2)
+            .unwrap()
+            .replace('|', "")
+            .trim()
+            .is_empty());
+
+        // InsertCol left/right
+        let left = table_op_edit(src, &t, TableOp::InsertCol { c: 0, right: false })
+            .unwrap()
+            .apply(src);
+        assert!(left.starts_with("|     | a"), "{left}");
+        let right = table_op_edit(src, &t, TableOp::InsertCol { c: 0, right: true })
+            .unwrap()
+            .apply(src);
+        assert!(right.starts_with("| a   |     | b"), "{right}");
+
+        // MoveRow
+        assert!(table_op_edit(src, &t, TableOp::MoveRow(0, 1)).is_none());
+        assert!(table_op_edit(src, &t, TableOp::MoveRow(1, -1)).is_none());
+        assert!(table_op_edit(src, &t, TableOp::MoveRow(2, 1)).is_none());
+        let moved_row = table_op_edit(src, &t, TableOp::MoveRow(1, 1))
+            .unwrap()
+            .apply(src);
+        assert!(
+            moved_row.lines().nth(2).unwrap().contains('3'),
+            "{moved_row}"
+        );
+        assert!(
+            moved_row.lines().nth(3).unwrap().contains('1'),
+            "{moved_row}"
+        );
+
+        // MoveCol
+        assert!(table_op_edit(src, &t, TableOp::MoveCol(0, -1)).is_none());
+        assert!(table_op_edit(src, &t, TableOp::MoveCol(1, 1)).is_none());
+        let moved_col = table_op_edit(src, &t, TableOp::MoveCol(0, 1))
+            .unwrap()
+            .apply(src);
+        assert!(moved_col.starts_with("| b   | a"), "{moved_col}");
     }
 
     #[test]

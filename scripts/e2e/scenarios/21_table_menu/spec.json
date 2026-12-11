@@ -1,0 +1,48 @@
+{
+  "description": "Rich editor table menu actions and Alt+Arrow moves (align, insert, move, delete, single-step undo)",
+  "fixtures": [
+    {"src": "empty.md", "dst": "rich.md"}
+  ],
+  "checks": [
+    {
+      "type": "state_equals",
+      "file": "state.txt",
+      "expected": {"mode": "rich", "dirty": "true"}
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump.txt",
+      "substr": "| H1  | H2  |     | H3  |"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump.txt",
+      "substr": "| :-- | --- | --- | :-: |"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump.txt",
+      "substr": "| r0a | r0b |     | r0c |"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump.txt",
+      "substr": "| r2a | r2b | ins | r2c |"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/dump.txt",
+      "substr": "| r1a | r1b |     | r1c |"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/dump.txt",
+      "substr": "tmp"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/dump.txt",
+      "substr": "delcol"
+    }
+  ]
+}

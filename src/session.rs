@@ -27,6 +27,14 @@ fn default_glass() -> bool {
     crate::theme::DEFAULT_GLASS
 }
 
+fn default_editor_zoom() -> f32 {
+    1.0
+}
+
+fn default_image_dir() -> String {
+    "assets".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
@@ -49,6 +57,12 @@ pub struct Session {
     /// Manual order of a folder's entries, by folder path: names listed here come
     /// first, in this order; anything else follows in the default order.
     pub folder_order: std::collections::BTreeMap<String, Vec<String>>,
+    /// Editor font zoom multiplier; defaults to 1.0.
+    #[serde(default = "default_editor_zoom")]
+    pub editor_zoom: f32,
+    /// Relative folder name used when saving/copying inserted images; defaults to "assets".
+    #[serde(default = "default_image_dir")]
+    pub image_dir: String,
 }
 
 impl Default for Session {
@@ -65,6 +79,8 @@ impl Default for Session {
             glass: default_glass(),
             disabled_extensions: Vec::new(),
             folder_order: std::collections::BTreeMap::new(),
+            editor_zoom: default_editor_zoom(),
+            image_dir: default_image_dir(),
         }
     }
 }
@@ -264,6 +280,36 @@ mod tests {
         let loaded_on = read_path(&path).unwrap().unwrap();
         assert_eq!(loaded_on.theme, "tokyo-night");
         assert!(loaded_on.glass);
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn editor_zoom_and_image_dir_default_and_round_trip() {
+        let def = Session::default();
+        assert_eq!(def.editor_zoom, 1.0);
+        assert_eq!(def.image_dir, "assets");
+
+        let base = scratch("zoom-imagedir-roundtrip");
+        let path = path_in(&base);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Older session files without `editor_zoom` or `image_dir` get defaults.
+        fs::write(&path, r#"{"theme":"dark","roots":["/notes"]}"#).unwrap();
+        let legacy = read_path(&path).unwrap().unwrap();
+        assert_eq!(legacy.editor_zoom, 1.0);
+        assert_eq!(legacy.image_dir, "assets");
+
+        // Explicit custom values round-trip cleanly.
+        let custom = Session {
+            editor_zoom: 1.25,
+            image_dir: "media/img".into(),
+            ..Session::default()
+        };
+        save_to(&path, &custom).unwrap();
+        let loaded = read_path(&path).unwrap().unwrap();
+        assert_eq!(loaded.editor_zoom, 1.25);
+        assert_eq!(loaded.image_dir, "media/img");
 
         fs::remove_dir_all(&base).ok();
     }

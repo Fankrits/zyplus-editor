@@ -77,6 +77,10 @@ actions!(
         BlockQuote,
         Indent,
         Outdent,
+        TableMoveRowUp,
+        TableMoveRowDown,
+        TableMoveColLeft,
+        TableMoveColRight,
     ]
 );
 
@@ -2619,16 +2623,80 @@ impl RichEditor {
         self.place(target, false, true, false, cx);
     }
 
-    fn act_word_left(&mut self, _: &editor::WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+    fn word_left(&mut self, cx: &mut Context<Self>) {
         let target = editor::prev_word(&self.content, self.cursor());
         let target = clamp_out_of_marker(&self.model, target, false);
         self.place(target, false, false, false, cx);
     }
 
-    fn act_word_right(&mut self, _: &editor::WordRight, _: &mut Window, cx: &mut Context<Self>) {
+    fn word_right(&mut self, cx: &mut Context<Self>) {
         let target = editor::next_word(&self.content, self.cursor());
         let target = clamp_out_of_marker(&self.model, target, true);
         self.place(target, false, false, false, cx);
+    }
+
+    fn act_word_left(&mut self, _: &editor::WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.word_left(cx);
+    }
+
+    fn act_word_right(&mut self, _: &editor::WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.word_right(cx);
+    }
+
+    fn act_table_move_row_up(
+        &mut self,
+        _: &TableMoveRowUp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_table() {
+            let edit = rich_ops::table_move_row(&self.content, self.selection.clone(), -1);
+            self.run(edit, cx);
+        }
+    }
+
+    fn act_table_move_row_down(
+        &mut self,
+        _: &TableMoveRowDown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_table() {
+            let edit = rich_ops::table_move_row(&self.content, self.selection.clone(), 1);
+            self.run(edit, cx);
+        }
+    }
+
+    fn act_table_move_col_left(
+        &mut self,
+        _: &TableMoveColLeft,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_table() {
+            let edit = rich_ops::table_move_col(&self.content, self.selection.clone(), -1);
+            self.run(edit, cx);
+            return;
+        }
+        if crate::platform::Os::current() == crate::platform::Os::Mac {
+            self.word_left(cx);
+        }
+    }
+
+    fn act_table_move_col_right(
+        &mut self,
+        _: &TableMoveColRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_table() {
+            let edit = rich_ops::table_move_col(&self.content, self.selection.clone(), 1);
+            self.run(edit, cx);
+            return;
+        }
+        if crate::platform::Os::current() == crate::platform::Os::Mac {
+            self.word_right(cx);
+        }
     }
 
     fn act_select_word_left(
@@ -3066,6 +3134,7 @@ impl RichEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.overlays.table_menu = None;
         window.focus(&self.focus);
         let modified = event.modifiers.shift || event.modifiers.alt || event.modifiers.secondary();
         if event.click_count == 1 && !modified {
@@ -3116,6 +3185,55 @@ impl RichEditor {
         } else {
             self.place(offset, at_row_end, event.modifiers.shift, false, cx);
         }
+    }
+
+    pub(crate) fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus);
+        let Some((x, y)) = self.local(event.position) else {
+            return;
+        };
+        let Some(hover) = self.last_rows.iter().find_map(|row| {
+            let w = row.widget.as_ref()?;
+            if w.kind != WidgetKind::Table || !w.rect.contains(x, y) {
+                return None;
+            }
+            let (r, c) = w.cell_hover(x, y);
+            (r.is_some() || c.is_some()).then_some(Hover {
+                line: w.lines.start,
+                row: r,
+                col: c,
+            })
+        }) else {
+            return;
+        };
+        let range = self.blocks[self.block_of[hover.line]].lines.clone();
+        let table = rich_blocks::parse_table(&self.content, &self.model.lines[range]);
+        let total_rows = table.rows.len();
+        let total_cols = table.cols();
+        let row = hover.row.filter(|&r| r < total_rows);
+        let col = hover.col.filter(|&c| c < total_cols);
+        if row.is_none() && col.is_none() {
+            return;
+        }
+        let col_align = col.and_then(|c| table.aligns.get(c).copied());
+        self.overlays.slash = None;
+        self.overlays.dropdown = None;
+        self.overlays.link = None;
+        self.overlays.table_menu = Some(overlay::TableContextMenu {
+            line: hover.line,
+            row,
+            col,
+            total_rows,
+            total_cols,
+            col_align,
+            pos: (x, y),
+        });
+        cx.notify();
     }
 
     pub(crate) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -3598,7 +3716,12 @@ impl Render for RichEditor {
             .on_action(cx.listener(Self::act_ordered))
             .on_action(cx.listener(Self::act_tasks))
             .on_action(cx.listener(Self::act_quote))
+            .on_action(cx.listener(Self::act_table_move_row_up))
+            .on_action(cx.listener(Self::act_table_move_row_down))
+            .on_action(cx.listener(Self::act_table_move_col_left))
+            .on_action(cx.listener(Self::act_table_move_col_right))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))

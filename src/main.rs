@@ -1200,6 +1200,7 @@ impl Zyplus {
             glass: self.glass,
             disabled_extensions: self.disabled_extensions.iter().cloned().collect(),
             folder_order: self.folder_order.clone(),
+            ..session::Session::default()
         };
         let _ = session::save(&stored);
     }

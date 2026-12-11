@@ -125,7 +125,12 @@ pub fn app_bindings(os: Os) -> Vec<KeyBinding> {
 }
 
 /// Core text-editing bindings shared by `Editor` and `RichEditor`.
-fn text_editing_bindings(os: Os, context: &'static str, escape_early: bool) -> Vec<KeyBinding> {
+fn text_editing_bindings(
+    os: Os,
+    context: &'static str,
+    escape_early: bool,
+    alt_word_arrows: bool,
+) -> Vec<KeyBinding> {
     let c = Some(context);
     let mut out = Vec::with_capacity(28);
     out.extend([
@@ -151,9 +156,13 @@ fn text_editing_bindings(os: Os, context: &'static str, escape_early: bool) -> V
         KeyBinding::new("shift-end", editor::SelectEnd, c),
     ]);
     if os == Os::Mac {
+        if alt_word_arrows {
+            out.extend([
+                KeyBinding::new("alt-left", editor::WordLeft, c),
+                KeyBinding::new("alt-right", editor::WordRight, c),
+            ]);
+        }
         out.extend([
-            KeyBinding::new("alt-left", editor::WordLeft, c),
-            KeyBinding::new("alt-right", editor::WordRight, c),
             KeyBinding::new("shift-alt-left", editor::SelectWordLeft, c),
             KeyBinding::new("shift-alt-right", editor::SelectWordRight, c),
         ]);
@@ -184,7 +193,7 @@ fn text_editing_bindings(os: Os, context: &'static str, escape_early: bool) -> V
 
 /// Plain / code / single-line editor bindings under the `Editor` context.
 pub fn editor_bindings(os: Os) -> Vec<KeyBinding> {
-    text_editing_bindings(os, "Editor", false)
+    text_editing_bindings(os, "Editor", false, true)
 }
 
 /// Navigation bindings shared by `Editor` and `RichEditor`:
@@ -221,10 +230,14 @@ pub fn editor_nav_bindings(os: Os) -> Vec<KeyBinding> {
 /// WYSIWYG rich editor bindings under [`rich_editor::KEY_CONTEXT`].
 pub fn rich_bindings(os: Os) -> Vec<KeyBinding> {
     let c = Some(rich_editor::KEY_CONTEXT);
-    let mut out = text_editing_bindings(os, rich_editor::KEY_CONTEXT, true);
+    let mut out = text_editing_bindings(os, rich_editor::KEY_CONTEXT, true, false);
     out.extend([
         KeyBinding::new("tab", rich_editor::Indent, c),
         KeyBinding::new("shift-tab", rich_editor::Outdent, c),
+        KeyBinding::new("alt-up", rich_editor::TableMoveRowUp, c),
+        KeyBinding::new("alt-down", rich_editor::TableMoveRowDown, c),
+        KeyBinding::new("alt-left", rich_editor::TableMoveColLeft, c),
+        KeyBinding::new("alt-right", rich_editor::TableMoveColRight, c),
         KeyBinding::new(&primary(os, "b"), rich_editor::ToggleBold, c),
         KeyBinding::new(&primary(os, "i"), rich_editor::ToggleItalic, c),
         KeyBinding::new(&primary(os, "shift-x"), rich_editor::ToggleStrike, c),
@@ -507,8 +520,6 @@ mod tests {
             ("shift-down", Some("RichEditor"), "editor::SelectDown"),
             ("shift-home", Some("RichEditor"), "editor::SelectHome"),
             ("shift-end", Some("RichEditor"), "editor::SelectEnd"),
-            ("alt-left", Some("RichEditor"), "editor::WordLeft"),
-            ("alt-right", Some("RichEditor"), "editor::WordRight"),
             (
                 "shift-alt-left",
                 Some("RichEditor"),
@@ -527,6 +538,22 @@ mod tests {
             ("cmd-shift-z", Some("RichEditor"), "editor::Redo"),
             ("tab", Some("RichEditor"), "rich_editor::Indent"),
             ("shift-tab", Some("RichEditor"), "rich_editor::Outdent"),
+            ("alt-up", Some("RichEditor"), "rich_editor::TableMoveRowUp"),
+            (
+                "alt-down",
+                Some("RichEditor"),
+                "rich_editor::TableMoveRowDown",
+            ),
+            (
+                "alt-left",
+                Some("RichEditor"),
+                "rich_editor::TableMoveColLeft",
+            ),
+            (
+                "alt-right",
+                Some("RichEditor"),
+                "rich_editor::TableMoveColRight",
+            ),
             ("cmd-b", Some("RichEditor"), "rich_editor::ToggleBold"),
             ("cmd-i", Some("RichEditor"), "rich_editor::ToggleItalic"),
             (
@@ -697,15 +724,47 @@ mod tests {
                 assert!(has("ctrl-shift-z", Some(ctx), "editor::Redo"));
                 assert!(has("ctrl-y", Some(ctx), "editor::Redo"));
 
-                // alt-left / alt-right are macOS-only word moves.
+                // alt-left / alt-right word moves are macOS-only (never in Editor off macOS;
+                // in RichEditor they are table column moves).
                 let alt_left = Keystroke::parse("alt-left").unwrap();
                 let alt_right = Keystroke::parse("alt-right").unwrap();
-                assert!(
-                    !bindings.iter().any(|(s, c, _)| c.as_deref() == Some(ctx)
-                        && (s == &alt_left || s == &alt_right)),
-                    "{os:?}: alt-left/right must not be bound in {ctx}"
-                );
+                if ctx == "Editor" {
+                    assert!(
+                        !bindings.iter().any(|(s, c, _)| c.as_deref() == Some(ctx)
+                            && (s == &alt_left || s == &alt_right)),
+                        "{os:?}: alt-left/right must not be bound in {ctx}"
+                    );
+                } else {
+                    assert!(
+                        !bindings.iter().any(|(s, c, a)| c.as_deref() == Some(ctx)
+                            && (s == &alt_left || s == &alt_right)
+                            && (*a == "editor::WordLeft" || *a == "editor::WordRight")),
+                        "{os:?}: alt-left/right word moves must not be bound in {ctx}"
+                    );
+                }
             }
+
+            // Table row/column move keys in RichEditor.
+            assert!(has(
+                "alt-up",
+                Some("RichEditor"),
+                "rich_editor::TableMoveRowUp"
+            ));
+            assert!(has(
+                "alt-down",
+                Some("RichEditor"),
+                "rich_editor::TableMoveRowDown"
+            ));
+            assert!(has(
+                "alt-left",
+                Some("RichEditor"),
+                "rich_editor::TableMoveColLeft"
+            ));
+            assert!(has(
+                "alt-right",
+                Some("RichEditor"),
+                "rich_editor::TableMoveColRight"
+            ));
 
             // Rich formatting uses Ctrl equivalents.
             assert!(has("ctrl-b", Some("RichEditor"), "rich_editor::ToggleBold"));

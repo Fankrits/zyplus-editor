@@ -91,6 +91,13 @@ pub fn cell_at_offset(table: &SrcTable, lines: &[Line], offset: usize) -> Option
     if let Some(rc) = rich_blocks::cell_for(table, offset) {
         return Some(rc);
     }
+    for (r, row) in table.raw_rows.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            if cell.start <= offset && offset <= cell.end {
+                return Some((r, c));
+            }
+        }
+    }
     let line_idx = lines.iter().position(|l| {
         let ls = l.range.start;
         let le = l.range.end + 1;
@@ -686,6 +693,18 @@ mod tests {
         // Backspace and delete on empty cell return None
         assert!(cell_backspace(src, &t, 0, 0, t.rows[0][0].start).is_none());
         assert!(cell_delete(src, &t, 0, 0, t.rows[0][0].start).is_none());
+
+        // Caret placed inside an empty padded cell (like render/rebuild's starts[c])
+        // stays in that cell instead of jumping left to the previous cell.
+        let padded = "| aaaaa |       | b |\n| ----- | ----- | - |\n| 1     |       | 2 |\n";
+        let pm = parse(padded);
+        let pt = parse_table(padded, &pm.lines[0..3]);
+        let row2 = pm.lines[2].range.start;
+        let pipe2 = padded[row2..].match_indices('|').nth(1).unwrap().0 + row2;
+        assert_eq!(
+            cell_at_offset(&pt, &pm.lines[0..3], pipe2 + 2),
+            Some((1, 1))
+        );
     }
 
     #[test]
