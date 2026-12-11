@@ -776,9 +776,9 @@ pub fn build(ctx: &mut Ctx, kind: WidgetKind, lines: Range<usize>, top: f32) -> 
     match kind {
         WidgetKind::Table => build_table(ctx, lines, top, hover),
         WidgetKind::Image => build_image(ctx, lines, top, hover),
-        WidgetKind::Chart => build_chart(ctx, lines, top),
-        WidgetKind::Mermaid => build_card(ctx, lines, top, WidgetKind::Mermaid),
-        WidgetKind::Math => build_card(ctx, lines, top, WidgetKind::Math),
+        WidgetKind::Chart => build_chart(ctx, lines, top, hover.is_some()),
+        WidgetKind::Mermaid => build_card(ctx, lines, top, WidgetKind::Mermaid, hover.is_some()),
+        WidgetKind::Math => build_card(ctx, lines, top, WidgetKind::Math, hover.is_some()),
     }
 }
 
@@ -1157,7 +1157,15 @@ pub fn fence_text(content: &str, lines: &[Line], range: Range<usize>) -> String 
         .join("\n")
 }
 
-fn build_card(ctx: &mut Ctx, lines: Range<usize>, top: f32, kind: WidgetKind) -> Widget {
+/// `hovered`: the pointer is over the widget, which is when the full-screen
+/// button is shown.
+fn build_card(
+    ctx: &mut Ctx,
+    lines: Range<usize>,
+    top: f32,
+    kind: WidgetKind,
+    hovered: bool,
+) -> Widget {
     let dkind = match kind {
         WidgetKind::Mermaid => crate::diagram_cache::DiagramKind::Mermaid,
         WidgetKind::Math => crate::diagram_cache::DiagramKind::Math,
@@ -1202,8 +1210,9 @@ fn build_card(ctx: &mut Ctx, lines: Range<usize>, top: f32, kind: WidgetKind) ->
                     rect,
                     path: diagram.path,
                 },
-                // Only Mermaid diagrams open full screen; a formula is small.
-                buttons: if kind == WidgetKind::Mermaid {
+                // Only Mermaid diagrams open full screen (a formula is small), and
+                // the button shows only while the pointer is over the diagram.
+                buttons: if kind == WidgetKind::Mermaid && hovered {
                     vec![button(
                         ctx,
                         "",
@@ -1312,7 +1321,9 @@ fn build_error_card(
     }
 }
 
-fn build_chart(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
+/// `hovered`: the pointer is over the chart, which is when the full-screen
+/// button is shown.
+fn build_chart(ctx: &mut Ctx, lines: Range<usize>, top: f32, hovered: bool) -> Widget {
     let src = fence_text(ctx.content, ctx.lines, lines.clone());
     let rect = Rect {
         x: ctx.col_left,
@@ -1331,18 +1342,22 @@ fn build_chart(ctx: &mut Ctx, lines: Range<usize>, top: f32) -> Widget {
         },
         enter: ctx.lines[lines.start].range.start,
         body: Body::Chart { rect, src },
-        buttons: vec![button(
-            ctx,
-            "",
-            Rect {
-                x: rect.x + rect.w - FULLSCREEN_BTN - 6.0,
-                y: top + 8.0 + 6.0,
-                w: FULLSCREEN_BTN,
-                h: FULLSCREEN_BTN,
-            },
-            Action::Fullscreen(lines.start),
-            12.0,
-        )],
+        buttons: if hovered {
+            vec![button(
+                ctx,
+                "",
+                Rect {
+                    x: rect.x + rect.w - FULLSCREEN_BTN - 6.0,
+                    y: top + 8.0 + 6.0,
+                    w: FULLSCREEN_BTN,
+                    h: FULLSCREEN_BTN,
+                },
+                Action::Fullscreen(lines.start),
+                12.0,
+            )]
+        } else {
+            Vec::new()
+        },
     }
 }
 

@@ -1886,7 +1886,7 @@ impl RichEditor {
     /// Wraps the editor in a container with the overlays as siblings of it.
     pub(super) fn overlay_wrap(
         &mut self,
-        root: Div,
+        root: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {

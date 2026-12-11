@@ -488,17 +488,16 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
         }
         Cmd::Fullscreen(spec) => {
             if spec == "open" {
-                let target = cx
-                    .update_window(handle.into(), |view, _window, cx| {
+                let opened = cx
+                    .update_window(handle.into(), |view, window, cx| {
                         let root = view.downcast::<Zyplus>().ok()?;
                         let rich = root.read(cx).test_rich()?;
-                        rich.read(cx).test_fullscreen_button()
+                        Some(rich.update(cx, |rich, cx| rich.test_open_fullscreen(window, cx)))
                     })
                     .ok()
                     .flatten();
-                match target {
-                    Some(position) => mouse_down(handle, cx, position, 1, Modifiers::default()),
-                    None => eprintln!("[script] fullscreen open: no full-screen button on screen"),
+                if opened != Some(true) {
+                    eprintln!("[script] fullscreen open: no chart or diagram on screen");
                 }
             } else {
                 let spec = spec.clone();

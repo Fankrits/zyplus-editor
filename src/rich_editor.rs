@@ -3575,22 +3575,26 @@ impl RichEditor {
         })
     }
 
-    /// Window-space centre of the first chart's full-screen button (scripted tests).
+    /// Opens the first chart or Mermaid diagram on screen full screen, as its
+    /// button does. The button is only built while the pointer is over the
+    /// widget, so scripted tests call the action directly.
     #[cfg(debug_assertions)]
-    pub(crate) fn test_fullscreen_button(&self) -> Option<Point<Pixels>> {
-        let bounds = self.last_bounds?;
-        self.last_rows.iter().find_map(|row| {
-            let b = row
-                .widget
-                .as_ref()?
-                .buttons
-                .iter()
-                .find(|b| matches!(b.action, Action::Fullscreen(_)))?;
-            Some(point(
-                bounds.left() + px(b.rect.x + b.rect.w / 2.0),
-                bounds.top() + px(b.rect.y + b.rect.h / 2.0),
-            ))
-        })
+    pub(crate) fn test_open_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let line = self.last_rows.iter().find_map(|row| {
+            let w = row.widget.as_ref()?;
+            matches!(w.kind, WidgetKind::Chart | WidgetKind::Mermaid).then_some(w.lines.start)
+        });
+        match line {
+            Some(line) => {
+                self.run_action(Action::Fullscreen(line), window, cx);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Runs a widget control: copies a code fence, opens the language picker, or edits a table.
@@ -4299,6 +4303,7 @@ impl Render for RichEditor {
         let theme = Theme::for_name(&self.theme_name, window.appearance()).with_glass(self.glass);
         let m = self.metrics();
         let root = div()
+            .id("rich-editor")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .cursor(
@@ -4378,6 +4383,15 @@ impl Render for RichEditor {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            // The pointer left the editor: hide hover-only controls (the
+            // full-screen button, table and image handles).
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered && (this.widgets.hover.is_some() || this.hover_row.is_some()) {
+                    this.widgets.hover = None;
+                    this.hover_row = None;
+                    cx.notify();
+                }
+            }))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .child(RichElement {
                 editor: cx.entity(),
