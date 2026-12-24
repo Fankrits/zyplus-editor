@@ -318,6 +318,8 @@ pub fn image_ext(format: ImageFormat) -> &'static str {
         ImageFormat::Svg => "svg",
         ImageFormat::Bmp => "bmp",
         ImageFormat::Tiff => "tiff",
+        ImageFormat::Ico => "ico",
+        ImageFormat::Pnm => "pnm",
     }
 }
 
@@ -676,7 +678,7 @@ impl crate::rich_editor::RichEditor {
         }
         let Some(img) = item.entries().iter().find_map(|entry| match entry {
             ClipboardEntry::Image(img) => Some(img),
-            ClipboardEntry::String(_) => None,
+            ClipboardEntry::String(_) | ClipboardEntry::ExternalPaths(_) => None,
         }) else {
             return false;
         };

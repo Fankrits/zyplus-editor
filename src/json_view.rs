@@ -1782,7 +1782,7 @@ impl JsonView {
         cx: &mut Context<Self>,
     ) {
         self.menu = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if modifiers.shift {
             self.select_range_to(path);
         } else if is_secondary(modifiers) {
@@ -2069,7 +2069,7 @@ impl JsonView {
         });
         if let Some(path) = added {
             self.select_only(path);
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -2186,7 +2186,7 @@ impl JsonView {
             }
             self.cursor = paths.last().cloned();
             self.selection = paths;
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -2357,7 +2357,7 @@ impl JsonView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.edit = None;
         if !self.is_selected(&path) {
             self.select_only(path.clone());
@@ -2489,7 +2489,7 @@ impl JsonView {
             }));
         });
         let handle = input.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
         self.edit = Some(Edit { target, input });
         self.edit_window = Some(window.window_handle());
         cx.notify();
@@ -2503,7 +2503,7 @@ impl JsonView {
         }
         if let Some(handle) = self.edit_window {
             let focus = self.focus.clone();
-            let _ = handle.update(cx, |_, window, _| window.focus(&focus));
+            let _ = handle.update(cx, |_, window, cx| window.focus(&focus, cx));
         }
     }
 
@@ -2716,7 +2716,7 @@ impl JsonView {
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -2752,7 +2752,7 @@ impl JsonView {
         if self.mutate(cx, |doc| doc.sort_node(&path, &spec)).is_some() {
             self.notify_user("Sorted", false);
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 }
@@ -3718,7 +3718,7 @@ impl JsonView {
         let handle = self.text_editor.read(cx).focus_handle(cx);
         self.text_editor
             .update(cx, |editor, cx| editor.select(offset..offset, cx));
-        window.focus(&handle);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -3748,7 +3748,7 @@ impl JsonView {
                 view.update(app, |this, cx| this.tree_rows_for(range, window, cx))
             },
         )
-        .track_scroll(self.tree_scroll.clone())
+        .track_scroll(&self.tree_scroll)
         .size_full();
         div()
             .flex_1()
@@ -3835,7 +3835,7 @@ impl JsonView {
                 view.update(app, |this, cx| this.table_rows_for(range, window, cx))
             },
         )
-        .track_scroll(self.table_scroll.clone())
+        .track_scroll(&self.table_scroll)
         .size_full();
 
         let inner = div()
@@ -4064,7 +4064,7 @@ impl JsonView {
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.dialog = None;
                                 this.sort_all_keys(cx);
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                             }),
                         ),
                     )
@@ -4073,7 +4073,7 @@ impl JsonView {
                             |this, _: &ClickEvent, window, cx| {
                                 this.dialog = None;
                                 this.sort_all_lists(cx);
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                             },
                         )),
                     ),
@@ -4537,7 +4537,7 @@ impl JsonView {
             preview_error: false,
         })));
         let handle = query.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
         self.run_transform(cx);
         cx.notify();
     }
@@ -4547,7 +4547,7 @@ impl JsonView {
         self.dialog = None;
         if let Some(handle) = self.edit_window {
             let focus = self.focus.clone();
-            let _ = handle.update(cx, |_, window, _| window.focus(&focus));
+            let _ = handle.update(cx, |_, window, cx| window.focus(&focus, cx));
         }
         cx.notify();
     }
@@ -4619,7 +4619,7 @@ impl JsonView {
                 if self.mutate(cx, |doc| doc.set(&path, value)).is_some() {
                     self.notify_user("Transformed", false);
                 }
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
             }
             Err(message) => {
                 self.notify_user(message, true);
@@ -4990,7 +4990,7 @@ impl JsonView {
             Mode::Text => {}
         }
         match word {
-            "focus" => window.focus(&self.focus),
+            "focus" => window.focus(&self.focus, cx),
             "select" | "select-add" | "select-range" => {
                 let Some(path) = script_path(rest) else {
                     eprintln!("[script] json: bad path {rest:?}");

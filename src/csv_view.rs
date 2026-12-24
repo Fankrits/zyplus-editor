@@ -717,7 +717,7 @@ impl CsvView {
         self.editing_original = original;
         self.edit_window = Some(window.window_handle());
         let focus = self.cell_editor.read(cx).focus_handle(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.scroll_to_selection();
         cx.notify();
     }
@@ -739,10 +739,10 @@ impl CsvView {
         self.editing_original.clear();
         let focus = self.focus.clone();
         match window {
-            Some(window) => window.focus(&focus),
+            Some(window) => window.focus(&focus, cx),
             None => {
                 if let Some(handle) = self.edit_window {
-                    let _ = handle.update(cx, |_, window, _| window.focus(&focus));
+                    let _ = handle.update(cx, |_, window, cx| window.focus(&focus, cx));
                 }
             }
         }
@@ -766,7 +766,7 @@ impl CsvView {
         }
         self.finish_edit(true, Some(window), cx);
         self.selected = (row, col);
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -936,7 +936,7 @@ impl CsvView {
             self.emit(cx);
         }
         self.scroll_to_selection();
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -979,7 +979,7 @@ impl CsvView {
                 self.mode = Mode::Text;
                 if let Some(window) = window {
                     let focus = self.text_editor.read(cx).focus_handle(cx);
-                    window.focus(&focus);
+                    window.focus(&focus, cx);
                 }
             }
             Mode::Table => {
@@ -994,7 +994,7 @@ impl CsvView {
                         self.refresh_layout();
                         self.clamp_selection();
                         if let Some(window) = window {
-                            window.focus(&self.focus);
+                            window.focus(&self.focus, cx);
                         }
                     }
                     Err(err) => self.parse_error = Some(err),
@@ -1150,7 +1150,7 @@ impl CsvView {
                     .collect::<Vec<_>>()
             })
         })
-        .track_scroll(self.list_scroll.clone())
+        .track_scroll(&self.list_scroll)
         .flex_1()
         .min_h_0()
         .w(px(total_w));

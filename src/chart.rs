@@ -1191,7 +1191,14 @@ pub fn paint_scene_xf(
                     Align::Right => -width,
                 };
                 let at = to_point(origin, xf, *x, *y);
-                let _ = shaped.paint(point(at.x + px(dx), at.y), px(LABEL_LINE * z), window, cx);
+                let _ = shaped.paint(
+                    point(at.x + px(dx), at.y),
+                    px(LABEL_LINE * z),
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
         }
     }

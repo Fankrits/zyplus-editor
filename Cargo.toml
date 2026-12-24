@@ -6,7 +6,8 @@ description = "Zyplus, a markdown editor that gets out of the way"
 license = "MIT"
 
 [dependencies]
-gpui = { version = "0.2.2", features = ["macos-blade"] }
+gpui = { version = "0.3.0" }
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
 pulldown-cmark = "0.13"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -14,21 +15,21 @@ serde_json = "1"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 flate2 = "1.1.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-pdf-writer = "0.15.0"
+pdf-writer = "0.16.0"
 rustybuzz = "0.20"
 subsetter = "0.2.6"
-base64 = "0.22"
+base64 = "0.23"
 minisign-verify = "0.3"
 unicode-segmentation = "1.13"
-mermaid-svg = "0.7"
+mermaid-svg = "0.8"
 ratex-types = "0.1.16"
 ratex-parser = { version = "0.1.16", default-features = false }
 ratex-layout = { version = "0.1.16", default-features = false }
 ratex-svg = { version = "0.1.16", default-features = false, features = ["standalone", "embed-fonts"] }
-htmd = { version = "0.7", default-features = false, features = ["ego-tree"] }
+htmd = { version = "0.8", default-features = false, features = ["ego-tree"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-cocoa = "0.26"
+cocoa = "0.27"
 objc = "0.2"
 # Native NSGlassEffectView handle lookup (native_glass.rs).
 raw-window-handle = "0.6"
@@ -37,7 +38,7 @@ core-foundation = "0.10"
 
 # Blocking HTTP for the update check: rustls on Linux, the OS TLS elsewhere.
 [target.'cfg(target_os = "linux")'.dependencies]
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 x11-clipboard = "0.9"
 wl-clipboard-rs = "0.9"
 libc = "0.2"
@@ -46,7 +47,7 @@ libc = "0.2"
 clipboard-win = "5.5"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
@@ -71,8 +72,8 @@ icon = [
 osx_info_plist_exts = ["bundle/macos-document-types.plist"]
 
 [dev-dependencies]
-minisign = "0.10"
-resvg = { version = "0.45", default-features = false }
+minisign = "0.11"
+resvg = { version = "0.51", default-features = false }
 
 # `cargo run` builds: dependencies (gpui text shaping, syntect, image decoding) at full
 # optimisation, since unoptimised they make the editor stutter; this crate stays quick to rebuild.

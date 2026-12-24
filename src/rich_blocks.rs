@@ -1662,6 +1662,7 @@ fn paint_button_face(
         let _ = window.paint_svg(
             abs(bounds, b.icon_rect),
             SharedString::from(format!("icons/{name}.svg")),
+            None,
             gpui::TransformationMatrix::default(),
             t.muted.into(),
             cx,

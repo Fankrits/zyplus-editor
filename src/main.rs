@@ -27,8 +27,12 @@
 )]
 
 mod anim;
+// cocoa is deprecated in favour of objc2; migrate these call sites together.
+#[allow(deprecated)]
 mod app_icon;
 mod chart;
+// cocoa is deprecated in favour of objc2; migrate these call sites together.
+#[allow(deprecated)]
 mod clipboard_html;
 mod csv_view;
 mod diagram_cache;
@@ -44,6 +48,8 @@ mod json_view;
 mod keymap;
 mod math;
 mod mermaid;
+// cocoa is deprecated in favour of objc2; migrate these call sites together.
+#[allow(deprecated)]
 mod native_glass;
 mod nav;
 mod os;
@@ -80,10 +86,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    actions, canvas, div, px, rgb, size, AnimationExt, AnyElement, App, Application, Bounds,
-    ClipboardItem, Context, Div, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Rgba, ScrollHandle,
-    SharedString, Stateful, Window, WindowControlArea, WindowOptions,
+    actions, canvas, div, px, rgb, size, AnimationExt, AnyElement, App, Bounds, ClipboardItem,
+    Context, Div, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Rgba, ScrollHandle, SharedString,
+    Stateful, Window, WindowControlArea, WindowOptions,
 };
 
 use csv_view::CsvView;
@@ -1189,9 +1195,9 @@ impl Zyplus {
         match &self.modal {
             Some(Modal::Rename { input, .. }) | Some(Modal::NewFolder { input, .. }) => {
                 let handle = input.read(cx).focus_handle(cx);
-                window.focus(&handle);
+                window.focus(&handle, cx);
             }
-            Some(_) => window.focus(&self.focus),
+            Some(_) => window.focus(&self.focus, cx),
             None => {}
         }
     }
@@ -1199,9 +1205,9 @@ impl Zyplus {
     fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.active_tab() {
             let handle = tab.focus_handle(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
         } else {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -1661,8 +1667,8 @@ impl Zyplus {
     /// Applies a click on a sidebar row like react-arborist: Command/Ctrl toggles the
     /// row, Shift extends from the anchor, a plain click selects only this row.
     /// Returns true for a plain click, which also activates the row.
-    fn click_row(&mut self, id: &str, modifiers: &gpui::Modifiers) -> bool {
-        if modifiers.secondary() {
+    fn click_row(&mut self, id: &str, modifiers: &gpui::Modifiers, cx: &App) -> bool {
+        if modifiers.secondary(cx) {
             if self.sel.contains(id) {
                 self.sel.deselect(id);
             } else {
@@ -1737,13 +1743,19 @@ impl Zyplus {
     }
 
     /// Moves the keyboard cursor to the row at `index` and scrolls it into view.
-    fn tree_focus_index(&mut self, rows: &[tree::Row], index: usize, window: &mut Window) {
+    fn tree_focus_index(
+        &mut self,
+        rows: &[tree::Row],
+        index: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         if let Some(row) = rows.get(index) {
             self.sel.set_focus(&row.id);
             self.scroll_tree_to(index);
         }
         self.refocus_editor = false;
-        window.focus(&self.tree_focus);
+        window.focus(&self.tree_focus, cx);
     }
 
     /// Arrow keys: move the cursor, or open and close folders (see `nav::tree_move`).
@@ -1782,16 +1794,16 @@ impl Zyplus {
                     }
                     self.scroll_tree_to(index);
                     self.refocus_editor = false;
-                    window.focus(&self.tree_focus);
+                    window.focus(&self.tree_focus, cx);
                 } else {
-                    self.tree_focus_index(&rows, index, window);
+                    self.tree_focus_index(&rows, index, window, cx);
                 }
             }
             nav::TreeMove::Expand(index) | nav::TreeMove::Collapse(index) => {
                 let id = rows[index].id.clone();
                 self.toggle_folder(&id, cx);
                 self.refocus_editor = false;
-                window.focus(&self.tree_focus);
+                window.focus(&self.tree_focus, cx);
             }
         }
         cx.notify();
@@ -1975,7 +1987,7 @@ impl Zyplus {
                     .iter()
                     .position(|row| row.name.to_lowercase().starts_with(&term))
                 {
-                    self.tree_focus_index(&rows, index, window);
+                    self.tree_focus_index(&rows, index, window, cx);
                     cx.notify();
                 }
             }
@@ -2035,14 +2047,14 @@ impl Zyplus {
 
     fn tree_first(&mut self, _: &TreeFirst, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.tree_rows();
-        self.tree_focus_index(&rows, 0, window);
+        self.tree_focus_index(&rows, 0, window, cx);
         cx.notify();
     }
 
     fn tree_last(&mut self, _: &TreeLast, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.tree_rows();
         if let Some(last) = rows.len().checked_sub(1) {
-            self.tree_focus_index(&rows, last, window);
+            self.tree_focus_index(&rows, last, window, cx);
         }
         cx.notify();
     }
@@ -2059,7 +2071,7 @@ impl Zyplus {
             .and_then(|id| rows.iter().position(|row| row.id == id))
             .unwrap_or(0);
         let target = nav::page_target(current, start, stop, rows.len(), up);
-        self.tree_focus_index(&rows, target, window);
+        self.tree_focus_index(&rows, target, window, cx);
         cx.notify();
     }
 
@@ -2115,7 +2127,7 @@ impl Zyplus {
         };
         if step != 0.0 {
             let offset = self.tree_scroll.offset();
-            let max = f32::from(self.tree_scroll.max_offset().height);
+            let max = f32::from(self.tree_scroll.max_offset().y);
             let y = (f32::from(offset.y) + step).clamp(-max, 0.0);
             self.tree_scroll.set_offset(gpui::point(offset.x, px(y)));
         }
@@ -2658,7 +2670,7 @@ impl Zyplus {
         self.find.as_mut().unwrap().dirty = true;
         self.refresh_find(cx);
         let handle = self.find.as_ref().unwrap().query.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -4149,7 +4161,7 @@ impl Zyplus {
                     cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                         // Rows stop this event themselves, so it is the empty area here.
                         this.refocus_editor = false;
-                        window.focus(&this.tree_focus);
+                        window.focus(&this.tree_focus, cx);
                         let items = this.tree_area_menu();
                         this.open_menu(
                             f32::from(event.position.x),
@@ -4284,11 +4296,11 @@ impl Zyplus {
                             )
                         })
                         .on_mouse_down(MouseButton::Left, {
-                            cx.listener(move |this, _: &gpui::MouseDownEvent, window, _| {
+                            cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
                                 // Selecting happens on click, so pressing a selected row
                                 // to drag keeps the whole selection.
                                 this.refocus_editor = false;
-                                window.focus(&this.tree_focus);
+                                window.focus(&this.tree_focus, cx);
                             })
                         })
                         .on_click(
@@ -4297,10 +4309,12 @@ impl Zyplus {
                                 cx.stop_propagation();
                                 let modifiers = match event {
                                     gpui::ClickEvent::Mouse(mouse) => mouse.down.modifiers,
-                                    gpui::ClickEvent::Keyboard(_) => gpui::Modifiers::default(),
+                                    gpui::ClickEvent::Keyboard(_) | gpui::ClickEvent::Touch(_) => {
+                                        gpui::Modifiers::default()
+                                    }
                                 };
                                 this.refocus_editor = false;
-                                if !this.click_row(&row_id, &modifiers) {
+                                if !this.click_row(&row_id, &modifiers, cx) {
                                     cx.notify();
                                     return;
                                 }
@@ -4327,7 +4341,7 @@ impl Zyplus {
                                 // Stops the empty-area menu from opening over this one.
                                 cx.stop_propagation();
                                 this.refocus_editor = false;
-                                window.focus(&this.tree_focus);
+                                window.focus(&this.tree_focus, cx);
                                 if this.sel.contains(&menu_path) {
                                     this.sel.set_focus(&menu_path);
                                 } else {
@@ -6340,6 +6354,7 @@ fn theme_card(
         offset: gpui::point(px(0.0), px(0.0)),
         blur_radius: px(0.0),
         spread_radius: px(1.0),
+        inset: false,
     };
     div()
         .id(SharedString::from(format!("theme-{id}")))
@@ -6875,7 +6890,7 @@ impl Zyplus {
         }
         if std::mem::take(&mut self.focus_fullscreen) {
             if let Some(viewer) = &self.fullscreen {
-                window.focus(&viewer.focus);
+                window.focus(&viewer.focus, cx);
             }
         }
         let native_glass = native_glass::supported();
@@ -7199,9 +7214,15 @@ fn main_window_options(cx: &App) -> WindowOptions {
 }
 
 /// Opens the main window. `paths` open as tabs, which also skips the welcome
-/// screen. Closing the window with unsaved edits asks first.
-fn open_main_window(paths: Vec<String>, cx: &mut App) -> Option<gpui::WindowHandle<Zyplus>> {
-    cx.open_window(main_window_options(cx), |window, cx| {
+/// screen. Closing the window with unsaved edits asks first. Opening is
+/// asynchronous in gpui 0.3, so `then` gets the handle (or `None` on failure)
+/// once the window exists.
+fn open_main_window(
+    paths: Vec<String>,
+    cx: &mut App,
+    then: impl FnOnce(Option<gpui::WindowHandle<Zyplus>>, &mut App) + 'static,
+) {
+    let opening = cx.open_window(main_window_options(cx), |window, cx| {
         let view = cx.new(Zyplus::new);
         // Re-render when the OS theme or Wayland decoration mode changes.
         window
@@ -7217,8 +7238,15 @@ fn open_main_window(paths: Vec<String>, cx: &mut App) -> Option<gpui::WindowHand
                 .unwrap_or(true)
         });
         view
+    });
+    cx.spawn(async move |cx| {
+        let handle = opening.await;
+        if let Err(err) = &handle {
+            eprintln!("zyplus: could not open the main window: {err}");
+        }
+        cx.update(|cx| then(handle.ok(), cx));
     })
-    .ok()
+    .detach();
 }
 
 /// Opens paths in the main window, or a new one if it was closed. An empty
@@ -7232,9 +7260,8 @@ fn open_external(paths: Vec<String>, cx: &mut App) {
             });
         }
         None => {
-            if open_main_window(paths, cx).is_none() {
-                eprintln!("zyplus: could not open a window");
-            }
+            open_main_window(paths, cx, |_, cx| cx.activate(true));
+            return;
         }
     }
     cx.activate(true);
@@ -7298,6 +7325,7 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::separator(),
                 gpui::MenuItem::action("Quit Zyplus", Quit),
             ],
+            disabled: false,
         },
         gpui::Menu {
             name: "File".into(),
@@ -7313,6 +7341,7 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::separator(),
                 gpui::MenuItem::action("Close Tab", CloseTab),
             ],
+            disabled: false,
         },
         gpui::Menu {
             name: "Edit".into(),
@@ -7330,6 +7359,7 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::action("Find", Find),
                 gpui::MenuItem::action("Replace", Replace),
             ],
+            disabled: false,
         },
         gpui::Menu {
             name: "View".into(),
@@ -7345,6 +7375,7 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::action("Fold All", rich_editor::FoldAll),
                 gpui::MenuItem::action("Unfold All", rich_editor::UnfoldAll),
             ],
+            disabled: false,
         },
         gpui::Menu {
             name: "Window".into(),
@@ -7352,6 +7383,7 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::action("Minimize", Minimize),
                 gpui::MenuItem::action("Zoom", Zoom),
             ],
+            disabled: false,
         },
     ]
 }
@@ -7421,7 +7453,7 @@ fn main() {
     // Double-click and "Open With" on macOS. These callbacks run before
     // `run` starts and have no App, so URLs are queued for the poll loop.
     let (url_tx, url_rx) = std::sync::mpsc::channel::<Vec<String>>();
-    let app = Application::new().with_assets(app_icon::Assets);
+    let app = gpui_platform::application().with_assets(app_icon::Assets);
     app.on_open_urls(move |urls| {
         let _ = url_tx.send(os::urls_to_paths(&urls));
         os::wake();
@@ -7429,7 +7461,8 @@ fn main() {
     // Clicking the Dock icon with no window open brings one back.
     app.on_reopen(|cx| {
         if zyplus_window(cx).is_none() {
-            open_main_window(Vec::new(), cx);
+            open_main_window(Vec::new(), cx, |_, cx| cx.activate(true));
+            return;
         }
         cx.activate(true);
     });
@@ -7459,7 +7492,7 @@ fn main() {
 
         // Other platforms quit with their last window. macOS keeps the app
         // running, as its apps do.
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if window_chrome::should_quit_when_all_windows_closed(platform::Os::current())
                 && cx.windows().is_empty()
             {
@@ -7469,14 +7502,16 @@ fn main() {
         })
         .detach();
 
-        #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-        let Some(main_window) = open_main_window(startup_files, cx) else {
-            eprintln!("zyplus: could not open the main window");
-            cx.quit();
-            return;
-        };
-        #[cfg(debug_assertions)]
-        test_script::spawn(main_window, cx);
+        open_main_window(startup_files, cx, |main_window, cx| {
+            let Some(main_window) = main_window else {
+                cx.quit();
+                return;
+            };
+            #[cfg(debug_assertions)]
+            test_script::spawn(main_window, cx);
+            #[cfg(not(debug_assertions))]
+            let _ = main_window;
+        });
 
         // Drains files from later launches and from the OS. `primary` is moved
         // in so the single-instance socket lives as long as this task does. The
@@ -7493,9 +7528,7 @@ fn main() {
                 batches.push(batch);
             }
             for batch in batches {
-                if cx.update(|cx| open_external(batch, cx)).is_err() {
-                    return;
-                }
+                cx.update(|cx| open_external(batch, cx));
             }
             if futures::StreamExt::next(&mut wake_rx).await.is_none() {
                 return;

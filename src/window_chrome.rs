@@ -734,6 +734,7 @@ pub fn decorate_window(content: AnyElement, chrome: &Chrome, theme: &Theme) -> A
                     blur_radius: shadow_size / 2.0,
                     spread_radius: px(0.0),
                     offset: point(px(0.0), px(0.0)),
+                    inset: false,
                 }])
             })
             .on_mouse_move(|_e, _, cx| {

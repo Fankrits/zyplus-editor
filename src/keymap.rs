@@ -24,11 +24,16 @@ use crate::{
 /// gpui resolves `secondary-` via `cfg!(target_os = "macos")` at parse time;
 /// explicit prefixes produce identical `Keystroke`s at runtime on every OS and
 /// let unit tests on macOS exercise real Windows/Linux `ctrl-` keystrokes.
-fn primary(os: Os, rest: &str) -> String {
-    match os {
+///
+/// `KeyBinding::new` wants `&'static str`, so the string is leaked.
+// ponytail: leaks ~60 tiny strings per call; bindings are built once at startup
+// (plus in tests). Switch to `KeyBinding::load` if that ever changes.
+fn primary(os: Os, rest: &str) -> &'static str {
+    let s = match os {
         Os::Mac => format!("cmd-{rest}"),
         Os::Windows | Os::Linux => format!("ctrl-{rest}"),
-    }
+    };
+    Box::leak(s.into_boxed_str())
 }
 
 /// Global (`None`), shell (`Zyplus`), and sidebar tree (`ZyplusTree`) bindings.
@@ -39,7 +44,7 @@ pub fn app_bindings(os: Os) -> Vec<KeyBinding> {
     // off macOS only Quit is bound (Ctrl+H / Ctrl+M collide with common editing
     // keys, and Hide/Minimize menu items exist on macOS only; Windows also
     // leaves Alt+F4 to the OS).
-    out.push(KeyBinding::new(&primary(os, "q"), Quit, None));
+    out.push(KeyBinding::new(primary(os, "q"), Quit, None));
     if os == Os::Mac {
         out.push(KeyBinding::new("cmd-h", HideApp, None));
         out.push(KeyBinding::new("cmd-alt-h", HideOthers, None));
@@ -48,26 +53,26 @@ pub fn app_bindings(os: Os) -> Vec<KeyBinding> {
 
     let z = Some("Zyplus");
     out.extend([
-        KeyBinding::new(&primary(os, "s"), Save, z),
-        KeyBinding::new(&primary(os, "shift-s"), ExportMd, z),
-        KeyBinding::new(&primary(os, "p"), ExportPdf, z),
-        KeyBinding::new(&primary(os, "n"), NewFile, z),
-        KeyBinding::new(&primary(os, "shift-n"), NewFolder, z),
-        KeyBinding::new(&primary(os, "w"), CloseTab, z),
-        KeyBinding::new(&primary(os, "b"), ToggleSidebar, z),
-        KeyBinding::new(&primary(os, "e"), ToggleMode, z),
-        KeyBinding::new(&primary(os, "o"), OpenFolder, z),
-        KeyBinding::new(&primary(os, "shift-o"), OpenFile, z),
-        KeyBinding::new(&primary(os, "f"), Find, z),
-        KeyBinding::new(&primary(os, "alt-f"), Replace, z),
-        KeyBinding::new(&primary(os, ","), Settings, z),
-        KeyBinding::new(&primary(os, "/"), Shortcuts, z),
-        KeyBinding::new(&primary(os, "shift-c"), CopyMarkdown, z),
-        KeyBinding::new(&primary(os, "alt-c"), CopyPath, z),
-        KeyBinding::new(&primary(os, "="), ZoomIn, z),
-        KeyBinding::new(&primary(os, "+"), ZoomIn, z),
-        KeyBinding::new(&primary(os, "-"), ZoomOut, z),
-        KeyBinding::new(&primary(os, "0"), ZoomReset, z),
+        KeyBinding::new(primary(os, "s"), Save, z),
+        KeyBinding::new(primary(os, "shift-s"), ExportMd, z),
+        KeyBinding::new(primary(os, "p"), ExportPdf, z),
+        KeyBinding::new(primary(os, "n"), NewFile, z),
+        KeyBinding::new(primary(os, "shift-n"), NewFolder, z),
+        KeyBinding::new(primary(os, "w"), CloseTab, z),
+        KeyBinding::new(primary(os, "b"), ToggleSidebar, z),
+        KeyBinding::new(primary(os, "e"), ToggleMode, z),
+        KeyBinding::new(primary(os, "o"), OpenFolder, z),
+        KeyBinding::new(primary(os, "shift-o"), OpenFile, z),
+        KeyBinding::new(primary(os, "f"), Find, z),
+        KeyBinding::new(primary(os, "alt-f"), Replace, z),
+        KeyBinding::new(primary(os, ","), Settings, z),
+        KeyBinding::new(primary(os, "/"), Shortcuts, z),
+        KeyBinding::new(primary(os, "shift-c"), CopyMarkdown, z),
+        KeyBinding::new(primary(os, "alt-c"), CopyPath, z),
+        KeyBinding::new(primary(os, "="), ZoomIn, z),
+        KeyBinding::new(primary(os, "+"), ZoomIn, z),
+        KeyBinding::new(primary(os, "-"), ZoomOut, z),
+        KeyBinding::new(primary(os, "0"), ZoomReset, z),
     ]);
 
     if os == Os::Mac {
@@ -85,17 +90,17 @@ pub fn app_bindings(os: Os) -> Vec<KeyBinding> {
     }
 
     out.extend([
-        KeyBinding::new(&primary(os, "shift-]"), NextTab, z),
-        KeyBinding::new(&primary(os, "shift-["), PrevTab, z),
-        KeyBinding::new(&primary(os, "1"), GoToTab1, z),
-        KeyBinding::new(&primary(os, "2"), GoToTab2, z),
-        KeyBinding::new(&primary(os, "3"), GoToTab3, z),
-        KeyBinding::new(&primary(os, "4"), GoToTab4, z),
-        KeyBinding::new(&primary(os, "5"), GoToTab5, z),
-        KeyBinding::new(&primary(os, "6"), GoToTab6, z),
-        KeyBinding::new(&primary(os, "7"), GoToTab7, z),
-        KeyBinding::new(&primary(os, "8"), GoToTab8, z),
-        KeyBinding::new(&primary(os, "9"), GoToTab9, z),
+        KeyBinding::new(primary(os, "shift-]"), NextTab, z),
+        KeyBinding::new(primary(os, "shift-["), PrevTab, z),
+        KeyBinding::new(primary(os, "1"), GoToTab1, z),
+        KeyBinding::new(primary(os, "2"), GoToTab2, z),
+        KeyBinding::new(primary(os, "3"), GoToTab3, z),
+        KeyBinding::new(primary(os, "4"), GoToTab4, z),
+        KeyBinding::new(primary(os, "5"), GoToTab5, z),
+        KeyBinding::new(primary(os, "6"), GoToTab6, z),
+        KeyBinding::new(primary(os, "7"), GoToTab7, z),
+        KeyBinding::new(primary(os, "8"), GoToTab8, z),
+        KeyBinding::new(primary(os, "9"), GoToTab9, z),
     ]);
 
     let tree = Some("ZyplusTree");
@@ -108,8 +113,8 @@ pub fn app_bindings(os: Os) -> Vec<KeyBinding> {
         KeyBinding::new("right", TreeRight, tree),
         KeyBinding::new("shift-up", TreeSelectUp, tree),
         KeyBinding::new("shift-down", TreeSelectDown, tree),
-        KeyBinding::new(&primary(os, "down"), TreeSelectFocused, tree),
-        KeyBinding::new(&primary(os, "a"), TreeSelectAll, tree),
+        KeyBinding::new(primary(os, "down"), TreeSelectFocused, tree),
+        KeyBinding::new(primary(os, "a"), TreeSelectAll, tree),
         KeyBinding::new("home", TreeFirst, tree),
         KeyBinding::new("end", TreeLast, tree),
         KeyBinding::new("pageup", TreePageUp, tree),
@@ -120,8 +125,8 @@ pub fn app_bindings(os: Os) -> Vec<KeyBinding> {
     ]);
 
     out.extend([
-        KeyBinding::new(&primary(os, "g"), FindNext, z),
-        KeyBinding::new(&primary(os, "shift-g"), FindPrev, z),
+        KeyBinding::new(primary(os, "g"), FindNext, z),
+        KeyBinding::new(primary(os, "shift-g"), FindPrev, z),
         KeyBinding::new("shift-enter", FindPrev, z),
         KeyBinding::new("escape", CloseOverlay, z),
     ]);
@@ -180,13 +185,13 @@ fn text_editing_bindings(
         ]);
     }
     out.extend([
-        KeyBinding::new(&primary(os, "a"), editor::SelectAll, c),
-        KeyBinding::new(&primary(os, "c"), editor::Copy, c),
-        KeyBinding::new(&primary(os, "x"), editor::Cut, c),
-        KeyBinding::new(&primary(os, "v"), editor::Paste, c),
-        KeyBinding::new(&primary(os, "shift-v"), editor::PastePlain, c),
-        KeyBinding::new(&primary(os, "z"), editor::Undo, c),
-        KeyBinding::new(&primary(os, "shift-z"), editor::Redo, c),
+        KeyBinding::new(primary(os, "a"), editor::SelectAll, c),
+        KeyBinding::new(primary(os, "c"), editor::Copy, c),
+        KeyBinding::new(primary(os, "x"), editor::Cut, c),
+        KeyBinding::new(primary(os, "v"), editor::Paste, c),
+        KeyBinding::new(primary(os, "shift-v"), editor::PastePlain, c),
+        KeyBinding::new(primary(os, "z"), editor::Undo, c),
+        KeyBinding::new(primary(os, "shift-z"), editor::Redo, c),
     ]);
     if os != Os::Mac {
         out.push(KeyBinding::new("ctrl-y", editor::Redo, c));
@@ -244,29 +249,29 @@ pub fn rich_bindings(os: Os) -> Vec<KeyBinding> {
         KeyBinding::new("alt-down", rich_editor::TableMoveRowDown, c),
         KeyBinding::new("alt-left", rich_editor::TableMoveColLeft, c),
         KeyBinding::new("alt-right", rich_editor::TableMoveColRight, c),
-        KeyBinding::new(&primary(os, "b"), rich_editor::ToggleBold, c),
-        KeyBinding::new(&primary(os, "i"), rich_editor::ToggleItalic, c),
-        KeyBinding::new(&primary(os, "shift-x"), rich_editor::ToggleStrike, c),
-        KeyBinding::new(&primary(os, "shift-m"), rich_editor::ToggleCode, c),
-        KeyBinding::new(&primary(os, "k"), rich_editor::InsertLink, c),
+        KeyBinding::new(primary(os, "b"), rich_editor::ToggleBold, c),
+        KeyBinding::new(primary(os, "i"), rich_editor::ToggleItalic, c),
+        KeyBinding::new(primary(os, "shift-x"), rich_editor::ToggleStrike, c),
+        KeyBinding::new(primary(os, "shift-m"), rich_editor::ToggleCode, c),
+        KeyBinding::new(primary(os, "k"), rich_editor::InsertLink, c),
         // Note: on European keyboard layouts, AltGr sends Ctrl+Alt, so
         // `ctrl-alt-<digit>` off macOS can collide with AltGr-composed
         // characters (such as `@`, `²`, `³`, `{`, `[`, `]`, `}`).
-        KeyBinding::new(&primary(os, "alt-0"), rich_editor::SetParagraph, c),
-        KeyBinding::new(&primary(os, "alt-1"), rich_editor::Heading1, c),
-        KeyBinding::new(&primary(os, "alt-2"), rich_editor::Heading2, c),
-        KeyBinding::new(&primary(os, "alt-3"), rich_editor::Heading3, c),
-        KeyBinding::new(&primary(os, "alt-4"), rich_editor::Heading4, c),
-        KeyBinding::new(&primary(os, "alt-5"), rich_editor::Heading5, c),
-        KeyBinding::new(&primary(os, "alt-6"), rich_editor::Heading6, c),
-        KeyBinding::new(&primary(os, "shift-8"), rich_editor::BulletList, c),
-        KeyBinding::new(&primary(os, "shift-7"), rich_editor::OrderedList, c),
-        KeyBinding::new(&primary(os, "shift-9"), rich_editor::TaskList, c),
-        KeyBinding::new(&primary(os, "shift-."), rich_editor::BlockQuote, c),
-        KeyBinding::new(&primary(os, "alt-["), rich_editor::Fold, c),
-        KeyBinding::new(&primary(os, "alt-]"), rich_editor::Unfold, c),
-        KeyBinding::new(&primary(os, "alt-shift-["), rich_editor::FoldAll, c),
-        KeyBinding::new(&primary(os, "alt-shift-]"), rich_editor::UnfoldAll, c),
+        KeyBinding::new(primary(os, "alt-0"), rich_editor::SetParagraph, c),
+        KeyBinding::new(primary(os, "alt-1"), rich_editor::Heading1, c),
+        KeyBinding::new(primary(os, "alt-2"), rich_editor::Heading2, c),
+        KeyBinding::new(primary(os, "alt-3"), rich_editor::Heading3, c),
+        KeyBinding::new(primary(os, "alt-4"), rich_editor::Heading4, c),
+        KeyBinding::new(primary(os, "alt-5"), rich_editor::Heading5, c),
+        KeyBinding::new(primary(os, "alt-6"), rich_editor::Heading6, c),
+        KeyBinding::new(primary(os, "shift-8"), rich_editor::BulletList, c),
+        KeyBinding::new(primary(os, "shift-7"), rich_editor::OrderedList, c),
+        KeyBinding::new(primary(os, "shift-9"), rich_editor::TaskList, c),
+        KeyBinding::new(primary(os, "shift-."), rich_editor::BlockQuote, c),
+        KeyBinding::new(primary(os, "alt-["), rich_editor::Fold, c),
+        KeyBinding::new(primary(os, "alt-]"), rich_editor::Unfold, c),
+        KeyBinding::new(primary(os, "alt-shift-["), rich_editor::FoldAll, c),
+        KeyBinding::new(primary(os, "alt-shift-]"), rich_editor::UnfoldAll, c),
     ]);
     out
 }
@@ -432,7 +437,8 @@ mod tests {
         action: &'static str,
     ) -> (Keystroke, Option<String>, &'static str) {
         (
-            Keystroke::parse(spec).unwrap_or_else(|e| panic!("bad golden spec {spec:?}: {e}")),
+            Keystroke::parse_with_os(spec, gpui::OperatingSystem::Mac)
+                .unwrap_or_else(|e| panic!("bad golden spec {spec:?}: {e}")),
             context.map(str::to_string),
             action,
         )
@@ -662,10 +668,11 @@ mod tests {
                     !stroke.key.is_empty(),
                     "{os:?}: empty key in binding for {action}"
                 );
-                let unparsed = stroke.unparse();
-                let reparsed = Keystroke::parse(&unparsed).unwrap_or_else(|err| {
-                    panic!("{os:?}: unparsed {unparsed:?} failed to reparse: {err}")
-                });
+                let unparsed = stroke.unparse(gpui::OperatingSystem::Mac);
+                let reparsed = Keystroke::parse_with_os(&unparsed, gpui::OperatingSystem::Mac)
+                    .unwrap_or_else(|err| {
+                        panic!("{os:?}: unparsed {unparsed:?} failed to reparse: {err}")
+                    });
                 assert_eq!(reparsed, stroke, "{os:?}: round-trip mismatch for {action}");
 
                 if let Some(prev) = seen.insert((stroke.clone(), context.clone()), action) {
@@ -714,7 +721,7 @@ mod tests {
         for os in [Os::Windows, Os::Linux] {
             let bindings: Vec<_> = all_bindings(os).iter().map(binding_tuple).collect();
             let has = |spec: &str, ctx: Option<&str>, action: &str| {
-                let want = Keystroke::parse(spec).unwrap();
+                let want = Keystroke::parse_with_os(spec, gpui::OperatingSystem::Mac).unwrap();
                 bindings
                     .iter()
                     .any(|(s, c, a)| s == &want && c.as_deref() == ctx && *a == action)
@@ -852,7 +859,7 @@ mod tests {
                 let lower = key.to_ascii_lowercase();
                 parts.push(&lower);
                 let spec = parts.join("-");
-                Keystroke::parse(&spec)
+                Keystroke::parse_with_os(&spec, gpui::OperatingSystem::Mac)
                     .unwrap_or_else(|e| panic!("keycaps {caps:?} -> {spec:?} failed: {e}"))
             })
             .collect()

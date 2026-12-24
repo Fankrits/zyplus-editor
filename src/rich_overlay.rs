@@ -1474,7 +1474,7 @@ impl RichEditor {
             self.overlays.blur_sub = Some(sub);
         }
         if std::mem::take(&mut self.overlays.refocus) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let link_focused = self
             .overlays
@@ -1731,7 +1731,7 @@ impl RichEditor {
             e.on_change = hook;
         });
         let handle = input.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -1849,7 +1849,7 @@ impl RichEditor {
             e.select(0..len, cx);
         });
         let handle = input.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -2124,7 +2124,7 @@ impl RichEditor {
         list: ListPopupState,
         rows: &[ListPopupRow],
         empty_label: &'static str,
-        on_scroll: impl Fn(&mut Self, &gpui::ScrollWheelEvent, &mut Context<Self>) + 'static,
+        on_scroll: impl Fn(&mut Self, &gpui::ScrollEvent, &mut Context<Self>) + 'static,
         on_hover: impl Fn(&mut Self, usize, &mut Context<Self>) + Clone + 'static,
         on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
@@ -2138,7 +2138,7 @@ impl RichEditor {
             .top(px(at.1))
             .w(px(width))
             .p_1()
-            .on_scroll_wheel(cx.listener(move |this, event, _, cx| {
+            .on_scroll(cx.listener(move |this, event, _, cx| {
                 on_scroll(this, event, cx);
                 cx.stop_propagation();
             }));
@@ -2452,7 +2452,7 @@ impl RichEditor {
                     _ => {}
                 }
             }))
-            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 let entries = this.lang_picker_entries();
                 let n =
                     crate::rich_lang_picker::rank_langs(&entries, &this.overlays.lang_query).len();

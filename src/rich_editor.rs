@@ -29,7 +29,6 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -38,7 +37,7 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, Rgba, ScrollWheelEvent, StrikethroughStyle, Style, TextRun,
+    PaintQuad, Pixels, Point, Rgba, ScrollEvent, StrikethroughStyle, Style, TextRun,
     UTF16Selection, UnderlineStyle, Window, WindowTextSystem,
 };
 
@@ -723,7 +722,7 @@ struct Quads {
 
 /// What one layout pass shapes with.
 struct Frame {
-    ts: Arc<WindowTextSystem>,
+    ts: Rc<WindowTextSystem>,
     body: Font,
     mono: Font,
     theme: Theme,
@@ -3744,8 +3743,9 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         self.overlays.table_menu = None;
-        window.focus(&self.focus);
-        let modified = event.modifiers.shift || event.modifiers.alt || event.modifiers.secondary();
+        window.focus(&self.focus, cx);
+        let modified =
+            event.modifiers.shift || event.modifiers.alt || event.modifiers.secondary(cx);
         if !modified && self.image_mouse_down(event, cx) {
             return;
         }
@@ -3765,7 +3765,7 @@ impl RichEditor {
         }
         self.close_lang_picker(cx);
         let (offset, at_row_end) = self.hit(event.position);
-        if event.click_count == 1 && event.modifiers.secondary() {
+        if event.click_count == 1 && event.modifiers.secondary(cx) {
             if let Some(url) = self.link_at(offset) {
                 cx.open_url(&url);
                 return;
@@ -3810,7 +3810,7 @@ impl RichEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let Some((x, y)) = self.local(event.position) else {
             return;
         };
@@ -3885,7 +3885,7 @@ impl RichEditor {
 
     pub(crate) fn on_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4129,14 +4129,6 @@ struct RichElement {
     editor: Entity<RichEditor>,
 }
 
-impl IntoElement for RichElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for RichElement {
     type RequestLayoutState = ();
     type PrepaintState = Prepaint;
@@ -4258,6 +4250,7 @@ impl Element for RichElement {
                 let _ = window.paint_svg(
                     Bounds::new(at, size(px(icon_size), px(icon_size))),
                     gpui::SharedString::from(format!("icons/{}.svg", label_icon(kind))),
+                    None,
                     gpui::TransformationMatrix::default(),
                     colour,
                     cx,
@@ -4392,7 +4385,7 @@ impl Render for RichEditor {
                     cx.notify();
                 }
             }))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(RichElement {
                 editor: cx.entity(),
             });

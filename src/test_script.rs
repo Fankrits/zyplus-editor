@@ -77,8 +77,8 @@ use std::time::Duration;
 
 use gpui::{
     point, px, App, AppContext, AsyncApp, ClipboardItem, Context, Entity, Focusable, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
-    ScrollWheelEvent, TouchPhase, WindowHandle,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    TouchPhase, WindowHandle,
 };
 
 use crate::platform::Os;
@@ -410,17 +410,18 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
         Cmd::Scroll { x, y, dy } => rich_mouse(
             handle,
             cx,
-            Mouse::Wheel(ScrollWheelEvent {
+            Mouse::Wheel(ScrollEvent {
                 position: point(px(*x), px(*y)),
                 // gpui reports a downward wheel as negative y; the script says dy > 0 is down.
                 delta: ScrollDelta::Pixels(point(px(0.0), px(-*dy))),
                 modifiers: Modifiers::default(),
                 touch_phase: TouchPhase::Moved,
+                source: Default::default(),
             }),
         ),
         Cmd::Clip(text) => {
             let text = text.clone();
-            let _ = cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
         }
         Cmd::PasteHtml { path, plain } => {
             let html = match std::fs::read_to_string(path) {
@@ -466,8 +467,6 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
         Cmd::DumpClip(path) => {
             let text = cx
                 .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
-                .ok()
-                .flatten()
                 .unwrap_or_default();
             write_file(path, &text);
         }
@@ -638,7 +637,7 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
             });
         }
         Cmd::Quit => {
-            let _ = cx.update(|cx| cx.quit());
+            cx.update(|cx| cx.quit());
         }
     }
 }
@@ -649,7 +648,7 @@ pub(crate) fn translate_key_spec(os: Os, spec: &str) -> String {
     if os == Os::Mac {
         return spec.to_string();
     }
-    let Ok(mut stroke) = Keystroke::parse(spec) else {
+    let Ok(mut stroke) = Keystroke::parse_with_os(spec, gpui::OperatingSystem::Mac) else {
         return spec.to_string();
     };
     if !stroke.modifiers.platform {
@@ -685,12 +684,12 @@ pub(crate) fn translate_key_spec(os: Os, spec: &str) -> String {
             stroke.modifiers.control = true;
         }
     }
-    stroke.unparse()
+    stroke.unparse(gpui::OperatingSystem::Mac)
 }
 
 fn key(handle: WindowHandle<Zyplus>, cx: &mut AsyncApp, spec: &str) {
     let translated = translate_key_spec(Os::current(), spec);
-    match Keystroke::parse(&translated) {
+    match Keystroke::parse_with_os(&translated, gpui::OperatingSystem::Mac) {
         Ok(stroke) => dispatch_key(handle, cx, stroke),
         Err(err) => eprintln!("[script] bad keystroke {spec:?} ({translated:?}): {err}"),
     }
@@ -712,7 +711,7 @@ enum Mouse {
     Down(MouseDownEvent),
     Up(MouseUpEvent),
     Move(MouseMoveEvent),
-    Wheel(ScrollWheelEvent),
+    Wheel(ScrollEvent),
 }
 
 fn rich_mouse(handle: WindowHandle<Zyplus>, cx: &mut AsyncApp, event: Mouse) {
@@ -870,8 +869,8 @@ impl Zyplus {
             return;
         };
         self.refocus_editor = false;
-        window.focus(&self.tree_focus);
-        if !self.click_row(path, &modifiers) {
+        window.focus(&self.tree_focus, cx);
+        if !self.click_row(path, &modifiers, cx) {
             cx.notify();
             return;
         }
@@ -1004,20 +1003,22 @@ impl Zyplus {
                         Modifiers::default(),
                     )
                 };
-                let event = ScrollWheelEvent {
+                let event = ScrollEvent {
                     position,
                     delta,
                     modifiers,
                     touch_phase: TouchPhase::Moved,
+                    source: Default::default(),
                 };
                 self.fs_wheel(&event, cx);
             }
             ("scroll", [dx, dy, ..]) => {
-                let event = ScrollWheelEvent {
+                let event = ScrollEvent {
                     position: at(400.0, 300.0),
                     delta: ScrollDelta::Pixels(point(px(*dx), px(*dy))),
                     modifiers: Modifiers::default(),
                     touch_phase: TouchPhase::Moved,
+                    source: Default::default(),
                 };
                 self.fs_wheel(&event, cx);
             }
@@ -1097,7 +1098,7 @@ impl Zyplus {
             _ => None,
         };
         match field {
-            Some(handle) => window.focus(&handle),
+            Some(handle) => window.focus(&handle, cx),
             None => self.focus_editor(window, cx),
         }
     }
@@ -1288,8 +1289,8 @@ mod tests {
             for os in [Os::Windows, Os::Linux] {
                 let got = translate_key_spec(os, mac_spec);
                 assert_eq!(
-                    Keystroke::parse(&got).unwrap(),
-                    Keystroke::parse(non_mac_spec).unwrap(),
+                    Keystroke::parse_with_os(&got, gpui::OperatingSystem::Mac).unwrap(),
+                    Keystroke::parse_with_os(non_mac_spec, gpui::OperatingSystem::Mac).unwrap(),
                     "{os:?}: {mac_spec:?} -> {got:?} (expected {non_mac_spec:?})"
                 );
             }
@@ -1325,9 +1326,12 @@ mod tests {
                 .collect();
             for spec in &specs {
                 let translated = translate_key_spec(os, spec);
-                let stroke = Keystroke::parse(&translated).unwrap_or_else(|err| {
-                    panic!("{os:?}: translated {spec:?} -> {translated:?} failed to parse: {err}")
-                });
+                let stroke = Keystroke::parse_with_os(&translated, gpui::OperatingSystem::Mac)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{os:?}: translated {spec:?} -> {translated:?} failed to parse: {err}"
+                        )
+                    });
                 assert!(
                     bound.contains(&stroke),
                     "{os:?}: e2e key spec {spec:?} translated to {translated:?} ({stroke:?}) is not bound"

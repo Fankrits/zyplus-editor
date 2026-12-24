@@ -275,7 +275,8 @@ mod tests {
         background: resvg::tiny_skia::Color,
     ) -> resvg::tiny_skia::Pixmap {
         let options = resvg::usvg::Options::default();
-        let tree = resvg::usvg::Tree::from_str(svg, &options).expect("resvg parses our SVG");
+        let tree = resvg::usvg::Tree::from_str(svg, &options, &Default::default())
+            .expect("resvg parses our SVG");
         let size = tree.size();
         let width = (size.width() * scale).ceil() as u32;
         let height = (size.height() * scale).ceil() as u32;

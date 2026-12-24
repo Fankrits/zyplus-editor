@@ -16,7 +16,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -25,7 +24,7 @@ use gpui::{
     CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollWheelEvent, SharedString, Style, TextRun, UTF16Selection, Window, WindowTextSystem,
+    ScrollEvent, SharedString, Style, TextRun, UTF16Selection, Window, WindowTextSystem,
 };
 
 use crate::highlight::{self, LineCache, TokenKind};
@@ -322,7 +321,7 @@ impl Scroll {
 /// What one layout pass shapes with: the text style, and the tokens of the
 /// window it starts from.
 struct Frame {
-    ts: Arc<WindowTextSystem>,
+    ts: Rc<WindowTextSystem>,
     font: Font,
     font_size: Pixels,
     line_height: f32,
@@ -1425,7 +1424,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.selecting = true;
         let (offset, at_row_end) = self.hit(event.position);
         if event.click_count >= 3 {
@@ -1450,12 +1449,7 @@ impl Editor {
         }
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.single_line {
             return;
         }
@@ -1859,14 +1853,6 @@ struct Prepaint {
     view_height: f32,
 }
 
-impl IntoElement for EditorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for EditorElement {
     type RequestLayoutState = ();
     type PrepaintState = Prepaint;
@@ -1984,6 +1970,8 @@ impl Element for EditorElement {
                 )
                 .origin,
                 px(prepaint.line_height),
+                gpui::TextAlign::Left,
+                None,
                 window,
                 cx,
             );
@@ -2071,7 +2059,7 @@ impl Render for Editor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(EditorElement {
                 editor: cx.entity(),
             })
