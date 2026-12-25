@@ -7856,7 +7856,7 @@ dependencies = [
 
 [[package]]
 name = "zyplus-gpui"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "base64 0.23.1",
  "clipboard-win",

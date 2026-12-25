@@ -1,6 +1,6 @@
 [package]
 name = "zyplus-gpui"
-version = "5.0.0"
+version = "5.1.0"
 edition = "2021"
 description = "Zyplus, a markdown editor that gets out of the way"
 license = "MIT"
@@ -56,7 +56,7 @@ winresource = "0.1"
 [package.metadata.bundle]
 name = "Zyplus"
 identifier = "com.fankrits.zyplus-editor"
-version = "5.0.0"
+version = "5.1.0"
 category = "Productivity"
 short_description = "A markdown editor that gets out of the way"
 long_description = "Zyplus is a local-first markdown editor: a project tree, tabs, a rendered preview, and your files stay on your machine."

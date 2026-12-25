@@ -1,6 +1,6 @@
 cask "zyplus" do
-  version "5.0.0"
-  sha256 "4caaaa8e9759ae72259b49844fef98c1372189f7409c8123bbb29a91681d1c91"
+  version "5.1.0"
+  sha256 "fb1a100d724c9b11f1d804c87bce8b072ddb904ab89853765406b6acb3861fb1"
 
   url "https://github.com/Fankrits/zyplus-editor/releases/download/v#{version}/Zyplus_#{version}_aarch64.dmg"
   name "Zyplus"
