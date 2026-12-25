@@ -16,7 +16,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -25,7 +24,7 @@ use gpui::{
     CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollWheelEvent, SharedString, Style, TextRun, UTF16Selection, Window, WindowTextSystem,
+    ScrollEvent, SharedString, Style, TextRun, UTF16Selection, Window, WindowTextSystem,
 };
 
 use crate::highlight::{self, LineCache, TokenKind};
@@ -94,6 +93,42 @@ const NEWLINE_MARK_WIDTH: f32 = FONT_SIZE * 0.6;
 /// past the bottom still finds them in the prefetched window.
 const TOKEN_SLACK_ROWS: usize = 2;
 
+/// Scaled typography and padding metrics for a multi-line [`Editor`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub scale: f32,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self { scale: 1.0 }
+    }
+}
+
+impl Metrics {
+    pub fn new(scale: f32) -> Self {
+        Self {
+            scale: crate::rich_editor::clamp_zoom(scale),
+        }
+    }
+
+    pub fn font_size(self) -> f32 {
+        FONT_SIZE * self.scale
+    }
+
+    pub fn line_height(self) -> f32 {
+        LINE_HEIGHT * self.scale
+    }
+
+    pub fn newline_mark_width(self) -> f32 {
+        NEWLINE_MARK_WIDTH * self.scale
+    }
+
+    pub fn caret_width(self) -> f32 {
+        (CARET_WIDTH * self.scale).max(1.0)
+    }
+}
+
 actions!(
     editor,
     [
@@ -122,6 +157,7 @@ actions!(
         SelectWordRight,
         SelectAll,
         Paste,
+        PastePlain,
         Cut,
         Copy,
         Undo,
@@ -184,6 +220,7 @@ pub struct Editor {
     /// Whether translucent glass chrome is active (skips painting square bg on
     /// multi-line editors so the parent `rounded_panel` forms the corners).
     pub glass: bool,
+    zoom: f32,
     /// The language the buffer is coloured as; `None` keeps the line-level Markdown colouring.
     language: Option<&'static str>,
     /// Built on first use and kept across repaints; see `highlight::LineCache`.
@@ -284,9 +321,10 @@ impl Scroll {
 /// What one layout pass shapes with: the text style, and the tokens of the
 /// window it starts from.
 struct Frame {
-    ts: Arc<WindowTextSystem>,
+    ts: Rc<WindowTextSystem>,
     font: Font,
     font_size: Pixels,
+    line_height: f32,
     theme: Theme,
     wrap: Option<f32>,
     highlighting: bool,
@@ -331,6 +369,7 @@ impl Editor {
             pad_y: PAD_Y,
             theme_name: "system".to_string(),
             glass: false,
+            zoom: 1.0,
             language: None,
             highlighter: None,
             layout: LayoutState::default(),
@@ -400,8 +439,47 @@ impl Editor {
     /// Token ranges for the lines the view starts with, enough for one view.
     pub fn highlight_visible(&mut self, view_height: f32) -> Option<Tokens> {
         let first = self.scroll.line;
-        let last = (first + rows_in(view_height) + TOKEN_SLACK_ROWS).min(self.line_count());
+        let lh = self.metrics().line_height();
+        let last = (first + rows_in(view_height, lh) + TOKEN_SLACK_ROWS).min(self.line_count());
         self.highlight_range(first, last)
+    }
+
+    fn metrics(&self) -> Metrics {
+        if self.single_line {
+            Metrics::default()
+        } else {
+            Metrics::new(self.zoom)
+        }
+    }
+
+    fn effective_pad_x(&self) -> f32 {
+        if self.single_line {
+            self.pad_x
+        } else {
+            self.pad_x * self.metrics().scale
+        }
+    }
+
+    fn effective_pad_y(&self) -> f32 {
+        if self.single_line {
+            self.pad_y
+        } else {
+            self.pad_y * self.metrics().scale
+        }
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let zoom = crate::rich_editor::clamp_zoom(zoom);
+        if (self.zoom - zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.zoom = zoom;
+        if !self.single_line {
+            self.layout.heights.clear();
+            self.layout.style_key = 0;
+            self.desired_x = None;
+        }
+        cx.notify();
     }
 
     pub fn text(&self) -> &str {
@@ -718,10 +796,12 @@ impl Editor {
         let highlighting = self.highlighting();
         let tokens_first = self.scroll.line;
         let tokens = self.highlight_visible(view_height).unwrap_or_default();
+        let line_height = self.metrics().line_height();
         Frame {
             ts: window.text_system().clone(),
             font,
             font_size,
+            line_height,
             theme,
             wrap,
             highlighting,
@@ -769,7 +849,7 @@ impl Editor {
             frame.font_size,
             &runs,
             frame.wrap.map(px),
-            px(LINE_HEIGHT),
+            px(frame.line_height),
         )
     }
 
@@ -813,7 +893,8 @@ impl Editor {
         let line = self.line_index_of(cursor);
         let para = self.paragraph(frame, line);
         let (row, _) = para.caret_row_x(cursor - self.line_starts[line], self.at_row_end);
-        let row_top = row as f32 * LINE_HEIGHT;
+        let lh = frame.line_height;
+        let row_top = row as f32 * lh;
         if line < self.scroll.line || (line == self.scroll.line && row_top < self.scroll.offset) {
             self.scroll = Scroll {
                 line,
@@ -822,11 +903,11 @@ impl Editor {
             return;
         }
         // Distance from the top of the view to the bottom of the caret's row.
-        let mut below = row_top + LINE_HEIGHT - self.scroll.offset;
+        let mut below = row_top + lh - self.scroll.offset;
         for above in self.scroll.line..line {
             below += self.line_height_px(frame, above);
         }
-        let limit = self.view_height - self.pad_y;
+        let limit = self.view_height - self.effective_pad_y();
         if below > limit {
             self.scroll_down(frame, below - limit);
         }
@@ -839,7 +920,7 @@ impl Editor {
         if self.single_line {
             ((self.view_height - LINE_HEIGHT) / 2.0).max(0.0)
         } else {
-            self.pad_y
+            self.effective_pad_y()
         }
     }
 
@@ -887,7 +968,7 @@ impl Editor {
         let wrap = if self.single_line {
             None
         } else {
-            Some((width - 2.0 * self.pad_x).max(16.0))
+            Some((width - 2.0 * self.effective_pad_x()).max(16.0))
         };
         self.wrap_width = wrap;
         let mut frame = self.frame(window, view_height, wrap);
@@ -928,7 +1009,7 @@ impl Editor {
         let (lines, bottom, ended) = self.walk(&mut frame);
         // Near the end of the document the view can show empty space below the
         // last line. Pull the top back so the last line sits on the bottom padding.
-        let slack = self.view_height - self.pad_y - bottom;
+        let slack = self.view_height - self.effective_pad_y() - bottom;
 
         if ended && slack > 0.0 && (self.scroll.line > 0 || self.scroll.offset > 0.0) {
             self.scroll_up(&mut frame, slack);
@@ -943,6 +1024,7 @@ impl Editor {
         self.language.hash(&mut hasher);
         frame.font.family.as_ref().hash(&mut hasher);
         f32::from(frame.font_size).to_bits().hash(&mut hasher);
+        frame.line_height.to_bits().hash(&mut hasher);
         frame.wrap.map(f32::to_bits).hash(&mut hasher);
         hasher.finish()
     }
@@ -951,8 +1033,10 @@ impl Editor {
     fn overlay(&self, lines: &[VisibleLine], bounds: Bounds<Pixels>, theme: &Theme) -> Overlay {
         let mut out = Overlay::default();
         let caret = self.cursor();
+        let pad_x = self.effective_pad_x();
+        let m = self.metrics();
         for line in lines {
-            let origin = point(bounds.left() + px(self.pad_x), bounds.top() + px(line.top));
+            let origin = point(bounds.left() + px(pad_x), bounds.top() + px(line.top));
             let end = line.start + line.para.len();
 
             let first = self
@@ -991,7 +1075,7 @@ impl Editor {
                     out.selection.push(fill(
                         Bounds::new(
                             point(origin.x + at.x, origin.y + at.y),
-                            size(px(NEWLINE_MARK_WIDTH), px(LINE_HEIGHT)),
+                            size(px(m.newline_mark_width()), px(m.line_height())),
                         ),
                         theme.selection,
                     ));
@@ -1004,7 +1088,7 @@ impl Editor {
                     caret - line.start,
                     self.at_row_end,
                     theme.cursor,
-                    px(CARET_WIDTH),
+                    px(m.caret_width()),
                 ));
             }
         }
@@ -1232,6 +1316,10 @@ impl Editor {
         }
     }
 
+    fn paste_plain(&mut self, _: &PastePlain, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste(&Paste, window, cx);
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selection.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1317,7 +1405,7 @@ impl Editor {
             return (self.cursor(), false);
         };
         let y = f32::from(position.y - bounds.top());
-        let x = f32::from(position.x - bounds.left()) - self.pad_x;
+        let x = f32::from(position.x - bounds.left()) - self.effective_pad_x();
         let line = self
             .last_lines
             .iter()
@@ -1336,7 +1424,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.selecting = true;
         let (offset, at_row_end) = self.hit(event.position);
         if event.click_count >= 3 {
@@ -1361,16 +1449,11 @@ impl Editor {
         }
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.single_line {
             return;
         }
-        let delta = f32::from(event.delta.pixel_delta(px(LINE_HEIGHT)).y);
+        let delta = f32::from(event.delta.pixel_delta(px(self.metrics().line_height())).y);
         self.scroll_px -= delta;
         cx.notify();
     }
@@ -1518,10 +1601,10 @@ impl EntityInputHandler for Editor {
         // A range that crosses a soft wrap is measured to the start of its row.
         let right = if to.y == from.y { to.x } else { from.x };
         let top = bounds.top() + px(line.top) + from.y;
-        let left = bounds.left() + px(self.pad_x);
+        let left = bounds.left() + px(self.effective_pad_x());
         Some(Bounds::from_corners(
             point(left + from.x, top),
-            point(left + right, top + px(LINE_HEIGHT)),
+            point(left + right, top + px(self.metrics().line_height())),
         ))
     }
 
@@ -1569,8 +1652,8 @@ pub fn fence_marks(content: &str) -> Vec<bool> {
 }
 
 /// Rows of `height` px the view spans, rounded up.
-fn rows_in(height: f32) -> usize {
-    (height / LINE_HEIGHT).ceil().max(0.0) as usize
+fn rows_in(height: f32, line_height: f32) -> usize {
+    (height / line_height).ceil().max(0.0) as usize
 }
 
 /// Which class a character belongs to for word selection and word motion.
@@ -1766,15 +1849,8 @@ struct Prepaint {
     overlay: Overlay,
     bounds: Bounds<Pixels>,
     pad_x: f32,
+    line_height: f32,
     view_height: f32,
-}
-
-impl IntoElement for EditorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for EditorElement {
@@ -1813,17 +1889,23 @@ impl Element for EditorElement {
     ) -> Self::PrepaintState {
         let width = f32::from(bounds.size.width);
         let view_height = f32::from(bounds.size.height);
-        let (lines, overlay, pad_x) = self.editor.update(cx, |editor, _| {
+        let (lines, overlay, pad_x, line_height) = self.editor.update(cx, |editor, _| {
             let lines = editor.layout_frame(window, width, view_height);
             let theme = Theme::for_name(&editor.theme_name, window.appearance());
             let overlay = editor.overlay(&lines, bounds, &theme);
-            (lines, overlay, editor.pad_x)
+            (
+                lines,
+                overlay,
+                editor.effective_pad_x(),
+                editor.metrics().line_height(),
+            )
         });
         Prepaint {
             lines,
             overlay,
             bounds,
             pad_x,
+            line_height,
             view_height,
         }
     }
@@ -1887,7 +1969,9 @@ impl Element for EditorElement {
                     prepaint.bounds.size,
                 )
                 .origin,
-                px(LINE_HEIGHT),
+                px(prepaint.line_height),
+                gpui::TextAlign::Left,
+                None,
                 window,
                 cx,
             );
@@ -1920,6 +2004,7 @@ impl Element for EditorElement {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_name(&self.theme_name, window.appearance()).with_glass(self.glass);
+        let m = self.metrics();
         div()
             .key_context("Editor")
             .track_focus(&self.focus)
@@ -1935,9 +2020,9 @@ impl Render for Editor {
             .text_size(px(if self.single_line {
                 INPUT_FONT_SIZE
             } else {
-                FONT_SIZE
+                m.font_size()
             }))
-            .line_height(px(LINE_HEIGHT))
+            .line_height(px(m.line_height()))
             .when(!self.single_line, |el| el.font_family(mono_font()))
             .text_color(theme.fg)
             .on_action(cx.listener(Self::backspace))
@@ -1966,6 +2051,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::select_doc_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::paste_plain))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::undo))
@@ -1973,7 +2059,7 @@ impl Render for Editor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(EditorElement {
                 editor: cx.entity(),
             })
@@ -2135,5 +2221,23 @@ mod tests {
             pick_mono_font(&installed(&[last, MONO_CANDIDATES[0]])),
             MONO_CANDIDATES[0]
         );
+    }
+
+    #[test]
+    fn editor_metrics_scale_and_clamp() {
+        let base = Metrics::default();
+        assert_eq!(base.font_size(), FONT_SIZE);
+        assert_eq!(base.line_height(), LINE_HEIGHT);
+        assert_eq!(base.newline_mark_width(), NEWLINE_MARK_WIDTH);
+        assert_eq!(base.caret_width(), CARET_WIDTH);
+
+        let zoomed = Metrics::new(1.5);
+        assert!((zoomed.font_size() - FONT_SIZE * 1.5).abs() < 1e-5);
+        assert!((zoomed.line_height() - LINE_HEIGHT * 1.5).abs() < 1e-5);
+        assert!((zoomed.newline_mark_width() - NEWLINE_MARK_WIDTH * 1.5).abs() < 1e-5);
+        assert!((zoomed.caret_width() - CARET_WIDTH * 1.5).abs() < 1e-5);
+
+        assert_eq!(Metrics::new(0.1).scale, crate::rich_editor::ZOOM_MIN);
+        assert_eq!(Metrics::new(9.0).scale, crate::rich_editor::ZOOM_MAX);
     }
 }

@@ -264,6 +264,17 @@ pub fn language_for_fence(name: &str) -> Option<&'static str> {
     find_lang(word).map(|lang| lang.id)
 }
 
+/// Built-in highlighter specs `(id, fence_aliases, file_extensions)`.
+pub fn lang_specs() -> impl Iterator<
+    Item = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    ),
+> {
+    LANGS.iter().map(|lang| (lang.id, lang.fences, lang.exts))
+}
+
 /// Highlights a whole text. Unknown languages come back as one plain token.
 pub fn highlight(language: &str, text: &str) -> Vec<(Range<usize>, TokenKind)> {
     if text.is_empty() {
@@ -595,7 +606,7 @@ pub fn prewarm(language: &'static str) {
         });
 }
 
-fn syntax_set() -> &'static SyntaxSet {
+pub fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
     SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }

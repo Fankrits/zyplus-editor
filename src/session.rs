@@ -23,8 +23,16 @@ fn default_mode() -> String {
     "plain".to_string()
 }
 
-fn default_glass() -> bool {
-    crate::theme::DEFAULT_GLASS
+fn default_glass_opacity() -> f32 {
+    crate::theme::GLASS_OPACITY_DEFAULT
+}
+
+fn default_editor_zoom() -> f32 {
+    crate::rich_editor::ZOOM_DEFAULT
+}
+
+fn default_image_dir() -> String {
+    "assets".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,14 +49,21 @@ pub struct Session {
     pub open_folders: Vec<String>,
     /// A [`crate::theme::THEMES`] id; defaults to "system" on fresh installs.
     pub theme: String,
-    /// Translucent frosted window chrome and OS backdrop blur; defaults to on.
-    #[serde(default = "default_glass")]
-    pub glass: bool,
+    /// Opacity of the frosted window chrome wash (`theme::GLASS_OPACITY_MIN..=1.0`).
+    /// Glass itself is always on; sessions saved with the old `glass` flag still load.
+    #[serde(default = "default_glass_opacity")]
+    pub glass_opacity: f32,
+    /// Editor font zoom factor (0.7..=2.0); defaults to 1.0.
+    #[serde(default = "default_editor_zoom")]
+    pub editor_zoom: f32,
     /// Built-in extensions the user turned off (ids: json, csv, chart, codefiles).
     pub disabled_extensions: Vec<String>,
     /// Manual order of a folder's entries, by folder path: names listed here come
     /// first, in this order; anything else follows in the default order.
     pub folder_order: std::collections::BTreeMap<String, Vec<String>>,
+    /// Relative folder name used when saving/copying inserted images; defaults to "assets".
+    #[serde(default = "default_image_dir")]
+    pub image_dir: String,
 }
 
 impl Default for Session {
@@ -62,9 +77,11 @@ impl Default for Session {
             autosave: false,
             open_folders: Vec::new(),
             theme: String::new(),
-            glass: default_glass(),
+            glass_opacity: default_glass_opacity(),
+            editor_zoom: default_editor_zoom(),
             disabled_extensions: Vec::new(),
             folder_order: std::collections::BTreeMap::new(),
+            image_dir: default_image_dir(),
         }
     }
 }
@@ -230,40 +247,98 @@ mod tests {
     }
 
     #[test]
-    fn glass_defaults_on_for_missing_field_and_round_trips_both_states() {
-        assert!(Session::default().glass);
+    fn glass_opacity_defaults_for_missing_field_ignores_old_glass_flag_and_round_trips() {
+        assert_eq!(
+            Session::default().glass_opacity,
+            crate::theme::GLASS_OPACITY_DEFAULT
+        );
 
-        let base = scratch("glass-roundtrip");
+        let base = scratch("glass-opacity-roundtrip");
         let path = path_in(&base);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
 
-        // Older session files without `glass` default to glass = true.
-        fs::write(&path, r#"{"theme":"dark","roots":["/notes"]}"#).unwrap();
+        // Older session files without `glass_opacity` get the default, and a
+        // stored `"glass": false` no longer matters (glass is always on).
+        fs::write(
+            &path,
+            r#"{"theme":"dark","glass":false,"roots":["/notes"]}"#,
+        )
+        .unwrap();
         let legacy = read_path(&path).unwrap().unwrap();
         assert_eq!(legacy.theme, "dark");
-        assert!(legacy.glass);
+        assert_eq!(legacy.glass_opacity, crate::theme::GLASS_OPACITY_DEFAULT);
 
-        // Explicit false round-trips cleanly.
-        let off = Session {
+        let custom = Session {
             theme: "mocha".into(),
-            glass: false,
+            glass_opacity: 0.45,
             ..Session::default()
         };
-        save_to(&path, &off).unwrap();
-        let loaded_off = read_path(&path).unwrap().unwrap();
-        assert_eq!(loaded_off.theme, "mocha");
-        assert!(!loaded_off.glass);
+        save_to(&path, &custom).unwrap();
+        let loaded = read_path(&path).unwrap().unwrap();
+        assert_eq!(loaded.theme, "mocha");
+        assert!((loaded.glass_opacity - 0.45).abs() < f32::EPSILON);
 
-        // Explicit true round-trips cleanly.
-        let on = Session {
-            theme: "tokyo-night".into(),
-            glass: true,
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn editor_zoom_and_image_dir_default_and_round_trip() {
+        let def = Session::default();
+        assert_eq!(def.editor_zoom, 1.0);
+        assert_eq!(def.image_dir, "assets");
+
+        let base = scratch("zoom-imagedir-roundtrip");
+        let path = path_in(&base);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Older session files without `editor_zoom` or `image_dir` get defaults.
+        fs::write(&path, r#"{"theme":"dark","roots":["/notes"]}"#).unwrap();
+        let legacy = read_path(&path).unwrap().unwrap();
+        assert_eq!(legacy.editor_zoom, 1.0);
+        assert_eq!(legacy.image_dir, "assets");
+
+        // Explicit custom values round-trip cleanly.
+        let custom = Session {
+            editor_zoom: 1.25,
+            image_dir: "media/img".into(),
             ..Session::default()
         };
-        save_to(&path, &on).unwrap();
-        let loaded_on = read_path(&path).unwrap().unwrap();
-        assert_eq!(loaded_on.theme, "tokyo-night");
-        assert!(loaded_on.glass);
+        save_to(&path, &custom).unwrap();
+        let loaded = read_path(&path).unwrap().unwrap();
+        assert_eq!(loaded.editor_zoom, 1.25);
+        assert_eq!(loaded.image_dir, "media/img");
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn editor_zoom_defaults_to_one_for_missing_field_and_round_trips() {
+        assert_eq!(Session::default().editor_zoom, 1.0);
+
+        let base = scratch("editor-zoom-roundtrip");
+        let path = path_in(&base);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Older session files without `editor_zoom` default to 1.0.
+        fs::write(&path, r#"{"theme":"dark","roots":["/notes"]}"#).unwrap();
+        let legacy = read_path(&path).unwrap().unwrap();
+        assert_eq!(legacy.editor_zoom, 1.0);
+
+        let zoomed = Session {
+            editor_zoom: 1.5,
+            ..Session::default()
+        };
+        save_to(&path, &zoomed).unwrap();
+        let loaded = read_path(&path).unwrap().unwrap();
+        assert!((loaded.editor_zoom - 1.5).abs() < f32::EPSILON);
+
+        let zoomed_out = Session {
+            editor_zoom: 0.8,
+            ..Session::default()
+        };
+        save_to(&path, &zoomed_out).unwrap();
+        let loaded_out = read_path(&path).unwrap().unwrap();
+        assert!((loaded_out.editor_zoom - 0.8).abs() < f32::EPSILON);
 
         fs::remove_dir_all(&base).ok();
     }

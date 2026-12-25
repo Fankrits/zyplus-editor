@@ -23,6 +23,7 @@
 //! drag <x1> <y1> <x2> <y2>  press, move, release
 //! scroll <x> <y> <dy>       wheel by dy px; positive scrolls down
 //! clip <text>               sets the clipboard (\n = newline)
+//! paste-html <file> [plain] feeds an HTML file through the rich paste path (\n = newline in plain)
 //! wait <ms>                 pause before the next command
 //! shot <file.png>           window capture (see below)
 //! dump <file>               writes the active tab's text (rich source in Rich mode)
@@ -30,8 +31,10 @@
 //! state <file>              writes key=value lines: path, mode, focus, rich state
 //! echo <text>               logs a marker line
 //! focus <editor|query|replace|tree>  moves keyboard focus (find bar fields, sidebar tree)
-//! rich-action <name>        runs a rich overlay command (bold, slash-N, etc.)
+//! rich-action <name>        runs a rich overlay or fold command (bold, slash-N, code-lang [lang], image-width <n>, fold <line>, unfold <line>, fold-all, unfold-all)
 //! image-path <path>         applies an image path to the active rich editor
+//! paste-image <path>        puts an image file on the rich editor's paste path
+//! drop-files <path>...      drops external file paths onto the active rich editor
 //! click-row <path> [shift|cmd]  a click on a sidebar row (select, then open or toggle); shift extends, cmd toggles
 //! drop-rows <folder>|<slot|into>|<path>|...  drops sidebar rows on a folder at a slot among its entries (a move or a reorder)
 //! menu-run <label>          runs an item of the open context menu (disabled items do nothing)
@@ -46,7 +49,7 @@
 //! menu <x> <y> tab <path>   opens a tab's right-click menu
 //! menu <x> <y> row <path>   opens a sidebar row's right-click menu
 //! menu <x> <y> tree         opens the empty-tree-area menu
-//! settings <section>        opens Settings on general|appearance|extensions|shortcuts|about, or `glass on|off|toggle`
+//! settings <section>        opens Settings on general|appearance|extensions|shortcuts|about, or sets `glass-opacity <0.3-1.0>`
 //! dialog delete <path>      opens the delete confirmation for a path
 //! dialog unsaved <path>     opens the unsaved-changes dialog for a tab
 //! dialog confirm            presses the open delete dialog's Delete button
@@ -56,6 +59,7 @@
 //! fullscreen scroll <dx> <dy>    two-finger scroll (pan) over the viewer
 //! fullscreen drag <x1> <y1> <x2> <y2>  drag in the viewer
 //! fullscreen dblclick <x> <y>    double click in the viewer
+//! zoom <factor>             sets the editor font zoom (0.7..=2.0)
 //! quit                      exits the app
 //! ```
 //!
@@ -73,8 +77,8 @@ use std::time::Duration;
 
 use gpui::{
     point, px, App, AppContext, AsyncApp, ClipboardItem, Context, Entity, Focusable, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
-    ScrollWheelEvent, TouchPhase, WindowHandle,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    TouchPhase, WindowHandle,
 };
 
 use crate::platform::Os;
@@ -102,6 +106,10 @@ enum Cmd {
         dy: f32,
     },
     Clip(String),
+    PasteHtml {
+        path: String,
+        plain: String,
+    },
     Wait(u64),
     Shot(String),
     Dump(String),
@@ -113,6 +121,10 @@ enum Cmd {
     RichAction(String),
     /// Replaces the active image url or inserts an image with the given path.
     ImagePath(String),
+    /// Reads an image file and runs the rich editor's clipboard-image paste path.
+    PasteImage(String),
+    /// Drops one or more external paths onto the active rich editor.
+    DropFiles(Vec<String>),
     /// Opens a context menu by name (`actions`, `tab <path>`, `row <path>`).
     Menu(String),
     ClickRow(String),
@@ -126,6 +138,7 @@ enum Cmd {
     Json(String),
     /// Full-screen viewer commands (`open`, `wheel`, `scroll`, `drag`, `dblclick`).
     Fullscreen(String),
+    Zoom(f32),
     Quit,
 }
 
@@ -193,6 +206,17 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
                 }
             }
             "clip" => Cmd::Clip(unescape(rest)),
+            "paste-html" => {
+                let trimmed = rest.trim_start();
+                let (path, plain) = match trimmed.split_once(' ') {
+                    Some((path, plain)) => (path.trim().to_string(), unescape(plain)),
+                    None => (trimmed.trim().to_string(), String::new()),
+                };
+                if path.is_empty() {
+                    return Err(format!("line {line_no}: paste-html requires a file path"));
+                }
+                Cmd::PasteHtml { path, plain }
+            }
             "wait" => Cmd::Wait(
                 rest.trim()
                     .parse()
@@ -206,6 +230,16 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
             "focus" => Cmd::Focus(rest.trim().to_string()),
             "rich-action" => Cmd::RichAction(rest.trim().to_string()),
             "image-path" => Cmd::ImagePath(rest.trim().to_string()),
+            "paste-image" => Cmd::PasteImage(rest.trim().to_string()),
+            "drop-files" => {
+                let paths = split_script_args(rest);
+                if paths.is_empty() {
+                    return Err(format!(
+                        "line {line_no}: drop-files takes at least one path"
+                    ));
+                }
+                Cmd::DropFiles(paths)
+            }
             "menu" => Cmd::Menu(rest.trim().to_string()),
             "click-row" => Cmd::ClickRow(rest.trim().to_string()),
             "drop-rows" => Cmd::DropRows(rest.trim().to_string()),
@@ -216,6 +250,7 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
             "replace-all" => Cmd::ReplaceAll,
             "json" => Cmd::Json(rest.trim().to_string()),
             "fullscreen" => Cmd::Fullscreen(rest.trim().to_string()),
+            "zoom" => Cmd::Zoom(num(rest)?),
             "quit" => Cmd::Quit,
             other => return Err(format!("line {line_no}: unknown command {other:?}")),
         };
@@ -227,6 +262,44 @@ fn parse(text: &str) -> Result<Vec<(usize, Cmd)>, String> {
 /// `\n` and `\t` escapes, so a script can type multi-line text on one line.
 fn unescape(s: &str) -> String {
     s.replace("\\n", "\n").replace("\\t", "\t")
+}
+
+/// Splits space-separated arguments while respecting `"..."` and `'...'` quotes.
+fn split_script_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                in_token = true;
+            }
+            Some(_) => {
+                cur.push(ch);
+                in_token = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    out.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    out
 }
 
 /// Starts the script if `ZYPLUS_TEST_SCRIPT` is set. Called once, after the
@@ -337,17 +410,39 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
         Cmd::Scroll { x, y, dy } => rich_mouse(
             handle,
             cx,
-            Mouse::Wheel(ScrollWheelEvent {
+            Mouse::Wheel(ScrollEvent {
                 position: point(px(*x), px(*y)),
                 // gpui reports a downward wheel as negative y; the script says dy > 0 is down.
                 delta: ScrollDelta::Pixels(point(px(0.0), px(-*dy))),
                 modifiers: Modifiers::default(),
                 touch_phase: TouchPhase::Moved,
+                source: Default::default(),
             }),
         ),
         Cmd::Clip(text) => {
             let text = text.clone();
-            let _ = cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+        }
+        Cmd::PasteHtml { path, plain } => {
+            let html = match std::fs::read_to_string(path) {
+                Ok(html) => html,
+                Err(err) => {
+                    eprintln!("[script] paste-html cannot read {path}: {err}");
+                    return;
+                }
+            };
+            let plain = plain.clone();
+            let _ = cx.update_window(handle.into(), |view, _window, cx| {
+                let rich = view
+                    .downcast::<Zyplus>()
+                    .ok()
+                    .and_then(|root| root.read(cx).test_rich());
+                if let Some(rich) = rich {
+                    rich.update(cx, |editor, cx| editor.test_paste_html(&html, &plain, cx));
+                } else {
+                    eprintln!("[script] paste-html ignored: active tab is not in Rich mode");
+                }
+            });
         }
         Cmd::Wait(ms) => {
             cx.background_executor()
@@ -372,8 +467,6 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
         Cmd::DumpClip(path) => {
             let text = cx
                 .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
-                .ok()
-                .flatten()
                 .unwrap_or_default();
             write_file(path, &text);
         }
@@ -394,17 +487,16 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
         }
         Cmd::Fullscreen(spec) => {
             if spec == "open" {
-                let target = cx
-                    .update_window(handle.into(), |view, _window, cx| {
+                let opened = cx
+                    .update_window(handle.into(), |view, window, cx| {
                         let root = view.downcast::<Zyplus>().ok()?;
                         let rich = root.read(cx).test_rich()?;
-                        rich.read(cx).test_fullscreen_button()
+                        Some(rich.update(cx, |rich, cx| rich.test_open_fullscreen(window, cx)))
                     })
                     .ok()
                     .flatten();
-                match target {
-                    Some(position) => mouse_down(handle, cx, position, 1, Modifiers::default()),
-                    None => eprintln!("[script] fullscreen open: no full-screen button on screen"),
+                if opened != Some(true) {
+                    eprintln!("[script] fullscreen open: no chart or diagram on screen");
                 }
             } else {
                 let spec = spec.clone();
@@ -456,6 +548,10 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
             let name = name.clone();
             let _ = handle.update(cx, |root, _, cx| root.test_settings(&name, cx));
         }
+        Cmd::Zoom(factor) => {
+            let factor = *factor;
+            let _ = handle.update(cx, |root, _, cx| root.set_editor_zoom_for_test(factor, cx));
+        }
         Cmd::Dialog(spec) => {
             let spec = spec.clone();
             let _ = handle.update(cx, |root, window, cx| root.test_dialog(&spec, window, cx));
@@ -473,7 +569,13 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
                     .and_then(|root| root.read(cx).test_rich());
                 if let Some(rich) = rich {
                     rich.update(cx, |editor, cx| {
-                        if !editor.overlay_action(&name, window, cx) {
+                        if let Some(arg) = name.strip_prefix("image-width ") {
+                            if !editor.test_set_image_width(arg, cx) {
+                                eprintln!("[script] bad image-width action {name:?}");
+                            }
+                        } else if !editor.test_fold_action(&name, cx)
+                            && !editor.overlay_action(&name, window, cx)
+                        {
                             eprintln!("[script] unknown rich action {name:?}");
                         }
                     });
@@ -494,8 +596,48 @@ async fn execute(cmd: &Cmd, handle: WindowHandle<Zyplus>, cx: &mut AsyncApp) {
                 }
             });
         }
+        Cmd::PasteImage(path_str) => {
+            let path = std::path::PathBuf::from(path_str);
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let format = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .and_then(crate::rich_images::image_format_from_ext)
+                        .unwrap_or(gpui::ImageFormat::Png);
+                    let item = ClipboardItem::new_image(&gpui::Image::from_bytes(format, bytes));
+                    let _ = cx.update_window(handle.into(), |view, _window, cx| {
+                        let rich = view
+                            .downcast::<Zyplus>()
+                            .ok()
+                            .and_then(|root| root.read(cx).test_rich());
+                        if let Some(rich) = rich {
+                            rich.update(cx, |editor, cx| {
+                                editor.try_paste_clipboard_image(&item, cx);
+                            });
+                        }
+                    });
+                }
+                Err(err) => eprintln!("[script] paste-image cannot read {}: {err}", path.display()),
+            }
+        }
+        Cmd::DropFiles(paths) => {
+            let paths: Vec<std::path::PathBuf> =
+                paths.iter().map(std::path::PathBuf::from).collect();
+            let _ = cx.update_window(handle.into(), |view, _window, cx| {
+                let rich = view
+                    .downcast::<Zyplus>()
+                    .ok()
+                    .and_then(|root| root.read(cx).test_rich());
+                if let Some(rich) = rich {
+                    rich.update(cx, |editor, cx| {
+                        editor.drop_image_files(&paths, None, cx);
+                    });
+                }
+            });
+        }
         Cmd::Quit => {
-            let _ = cx.update(|cx| cx.quit());
+            cx.update(|cx| cx.quit());
         }
     }
 }
@@ -506,7 +648,7 @@ pub(crate) fn translate_key_spec(os: Os, spec: &str) -> String {
     if os == Os::Mac {
         return spec.to_string();
     }
-    let Ok(mut stroke) = Keystroke::parse(spec) else {
+    let Ok(mut stroke) = Keystroke::parse_with_os(spec, gpui::OperatingSystem::Mac) else {
         return spec.to_string();
     };
     if !stroke.modifiers.platform {
@@ -542,12 +684,12 @@ pub(crate) fn translate_key_spec(os: Os, spec: &str) -> String {
             stroke.modifiers.control = true;
         }
     }
-    stroke.unparse()
+    stroke.unparse(gpui::OperatingSystem::Mac)
 }
 
 fn key(handle: WindowHandle<Zyplus>, cx: &mut AsyncApp, spec: &str) {
     let translated = translate_key_spec(Os::current(), spec);
-    match Keystroke::parse(&translated) {
+    match Keystroke::parse_with_os(&translated, gpui::OperatingSystem::Mac) {
         Ok(stroke) => dispatch_key(handle, cx, stroke),
         Err(err) => eprintln!("[script] bad keystroke {spec:?} ({translated:?}): {err}"),
     }
@@ -569,7 +711,7 @@ enum Mouse {
     Down(MouseDownEvent),
     Up(MouseUpEvent),
     Move(MouseMoveEvent),
-    Wheel(ScrollWheelEvent),
+    Wheel(ScrollEvent),
 }
 
 fn rich_mouse(handle: WindowHandle<Zyplus>, cx: &mut AsyncApp, event: Mouse) {
@@ -727,8 +869,8 @@ impl Zyplus {
             return;
         };
         self.refocus_editor = false;
-        window.focus(&self.tree_focus);
-        if !self.click_row(path, &modifiers) {
+        window.focus(&self.tree_focus, cx);
+        if !self.click_row(path, &modifiers, cx) {
             cx.notify();
             return;
         }
@@ -797,7 +939,7 @@ impl Zyplus {
         cx.notify();
     }
 
-    /// Opens Settings on the named section, or toggles Glass (`glass on|off|toggle`).
+    /// Opens Settings on the named section, or sets the Glass opacity (`glass-opacity <n>`).
     fn test_settings(&mut self, name: &str, cx: &mut Context<Self>) {
         let section = match name {
             "general" => SettingsSection::General,
@@ -805,16 +947,11 @@ impl Zyplus {
             "extensions" => SettingsSection::Extensions,
             "shortcuts" => SettingsSection::Shortcuts,
             "about" => SettingsSection::About,
-            "glass on" => {
-                self.apply_glass(true, cx);
-                return;
-            }
-            "glass off" => {
-                self.apply_glass(false, cx);
-                return;
-            }
-            "glass toggle" => {
-                self.apply_glass(!self.glass, cx);
+            other if other.starts_with("glass-opacity ") => {
+                match other["glass-opacity ".len()..].trim().parse::<f32>() {
+                    Ok(value) => self.apply_glass_opacity(value, cx),
+                    Err(_) => eprintln!("[script] bad glass-opacity {other:?}"),
+                }
                 return;
             }
             other => {
@@ -866,20 +1003,22 @@ impl Zyplus {
                         Modifiers::default(),
                     )
                 };
-                let event = ScrollWheelEvent {
+                let event = ScrollEvent {
                     position,
                     delta,
                     modifiers,
                     touch_phase: TouchPhase::Moved,
+                    source: Default::default(),
                 };
                 self.fs_wheel(&event, cx);
             }
             ("scroll", [dx, dy, ..]) => {
-                let event = ScrollWheelEvent {
+                let event = ScrollEvent {
                     position: at(400.0, 300.0),
                     delta: ScrollDelta::Pixels(point(px(*dx), px(*dy))),
                     modifiers: Modifiers::default(),
                     touch_phase: TouchPhase::Moved,
+                    source: Default::default(),
                 };
                 self.fs_wheel(&event, cx);
             }
@@ -959,7 +1098,7 @@ impl Zyplus {
             _ => None,
         };
         match field {
-            Some(handle) => window.focus(&handle),
+            Some(handle) => window.focus(&handle, cx),
             None => self.focus_editor(window, cx),
         }
     }
@@ -1013,6 +1152,12 @@ impl Zyplus {
             self.error
                 .as_ref()
                 .map_or(String::new(), |e| e.to_string().replace('\n', " "))
+        ));
+        out.push_str(&format!(
+            "notice={}\n",
+            self.notice
+                .as_ref()
+                .map_or(String::new(), |n| n.to_string().replace('\n', " "))
         ));
         out.push_str(&format!(
             "focus_on_shell={}\n",
@@ -1072,7 +1217,9 @@ impl Zyplus {
         ));
         out.push_str(&format!("sidebar_collapsed={}\n", self.sidebar_collapsed));
         out.push_str(&format!("theme={}\n", self.theme_name));
-        out.push_str(&format!("glass={}\n", self.glass));
+        out.push_str(&format!("glass={}\n", self.effective_glass()));
+        out.push_str(&format!("glass_opacity={:.2}\n", self.glass_opacity));
+        out.push_str(&format!("editor_zoom={:.2}\n", self.editor_zoom()));
         out.push_str(&format!(
             "native_glass={}\n",
             self.native_glass.is_visible()
@@ -1142,8 +1289,8 @@ mod tests {
             for os in [Os::Windows, Os::Linux] {
                 let got = translate_key_spec(os, mac_spec);
                 assert_eq!(
-                    Keystroke::parse(&got).unwrap(),
-                    Keystroke::parse(non_mac_spec).unwrap(),
+                    Keystroke::parse_with_os(&got, gpui::OperatingSystem::Mac).unwrap(),
+                    Keystroke::parse_with_os(non_mac_spec, gpui::OperatingSystem::Mac).unwrap(),
                     "{os:?}: {mac_spec:?} -> {got:?} (expected {non_mac_spec:?})"
                 );
             }
@@ -1179,9 +1326,12 @@ mod tests {
                 .collect();
             for spec in &specs {
                 let translated = translate_key_spec(os, spec);
-                let stroke = Keystroke::parse(&translated).unwrap_or_else(|err| {
-                    panic!("{os:?}: translated {spec:?} -> {translated:?} failed to parse: {err}")
-                });
+                let stroke = Keystroke::parse_with_os(&translated, gpui::OperatingSystem::Mac)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{os:?}: translated {spec:?} -> {translated:?} failed to parse: {err}"
+                        )
+                    });
                 assert!(
                     bound.contains(&stroke),
                     "{os:?}: e2e key spec {spec:?} translated to {translated:?} ({stroke:?}) is not bound"

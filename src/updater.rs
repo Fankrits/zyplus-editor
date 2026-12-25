@@ -672,35 +672,34 @@ fn user_agent() -> String {
     format!("Zyplus/{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Agent builder with the TLS backend this platform uses. ureq's `native-tls`
-/// feature only compiles the adapter; the connector must be handed to the agent,
-/// or every https request fails with "no TLS backend is configured". On Linux the
-/// default `tls` (rustls) feature is picked up without configuration.
-fn agent_builder() -> Result<ureq::AgentBuilder, String> {
+/// Config builder with the TLS backend this platform uses: rustls on Linux (the
+/// `rustls` feature), the OS TLS stack elsewhere (the `native-tls` feature).
+fn agent_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    let builder = ureq::Agent::config_builder().user_agent(user_agent());
     #[cfg(not(target_os = "linux"))]
-    {
-        let connector = ureq::native_tls::TlsConnector::new()
-            .map_err(|e| format!("Could not start the system TLS stack: {e}"))?;
-        Ok(ureq::AgentBuilder::new().tls_connector(std::sync::Arc::new(connector)))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Ok(ureq::AgentBuilder::new())
-    }
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build(),
+    );
+    builder
 }
 
 /// Blocking. Fetches the manifest (10s timeout, 256 KiB cap) and compares it
 /// with `current`. Never panics.
 pub fn check(current: &str) -> Result<Option<UpdateInfo>, String> {
-    let agent = agent_builder()?.timeout(Duration::from_secs(10)).build();
+    let agent: ureq::Agent = agent_config()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
     let resp = agent
         .get(&manifest_url())
-        .set("User-Agent", &user_agent())
-        .set("Accept", "application/json")
+        .header("Accept", "application/json")
         .call()
         .map_err(|e| format!("Update check failed: {e}"))?;
     let mut body = String::new();
-    resp.into_reader()
+    resp.into_body()
+        .into_reader()
         .take(MAX_MANIFEST_BYTES)
         .read_to_string(&mut body)
         .map_err(|e| format!("Could not read the update manifest: {e}"))?;
@@ -751,22 +750,24 @@ pub fn download_into(
     let part = dir.join(format!("{name}.part"));
 
     // No global timeout: a large artifact can take longer than any fixed bound.
-    let agent = agent_builder()?
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(30))
-        .build();
+    let agent: ureq::Agent = agent_config()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .timeout_per_write(Some(Duration::from_secs(30)))
+        .build()
+        .into();
     let resp = agent
         .get(&info.download_url)
-        .set("User-Agent", &user_agent())
         .call()
         .map_err(|e| format!("Download failed: {e}"))?;
     let total = resp
-        .header("Content-Length")
+        .headers()
+        .get("Content-Length")
+        .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&n| n > 0);
 
-    let mut reader = resp.into_reader();
+    let mut reader = resp.into_body().into_reader();
     if let Err(e) = stream_to(&mut reader, &part, total, progress) {
         let _ = fs::remove_file(&part);
         return Err(e);
@@ -2206,7 +2207,8 @@ mod signature_tests {
 
     /// A fresh keypair per test, with the public key base64-encoded in the updater manifest format.
     fn keypair() -> (minisign::KeyPair, String) {
-        let kp = minisign::KeyPair::generate_unencrypted_keypair().expect("generate keypair");
+        let kp = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .expect("generate keypair");
         let pk_text = kp.pk.to_box().expect("public key box").into_string();
         (kp, STANDARD.encode(pk_text))
     }

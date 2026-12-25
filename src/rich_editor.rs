@@ -29,7 +29,6 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -38,7 +37,7 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PaintQuad, Pixels, Point, Rgba, ScrollWheelEvent, StrikethroughStyle, Style, TextRun,
+    PaintQuad, Pixels, Point, Rgba, ScrollEvent, StrikethroughStyle, Style, TextRun,
     UTF16Selection, UnderlineStyle, Window, WindowTextSystem,
 };
 
@@ -46,6 +45,7 @@ use crate::editor::{self, mono_font, Scroll};
 use crate::highlight::{self, TokenKind};
 use crate::history::History;
 use crate::rich_blocks::{self, Action, Button, Hover, Widget, WidgetKind};
+use crate::rich_fold::{FoldLayout, FoldState};
 use crate::rich_model::{
     self, Block, BlockKind, CalloutKind, DisplayLine, InlineKind, InlineStyle, Line, LineKind,
     Model,
@@ -77,6 +77,14 @@ actions!(
         BlockQuote,
         Indent,
         Outdent,
+        TableMoveRowUp,
+        TableMoveRowDown,
+        TableMoveColLeft,
+        TableMoveColRight,
+        Fold,
+        Unfold,
+        FoldAll,
+        UnfoldAll,
     ]
 );
 
@@ -124,6 +132,154 @@ const CARET_WIDTH: f32 = 1.5;
 /// Width of the cell drawn for a selected line break.
 const NEWLINE_W: f32 = 8.0;
 const CODE_CACHE_LIMIT: usize = 128;
+
+pub const ZOOM_DEFAULT: f32 = 1.0;
+pub const ZOOM_MIN: f32 = 0.7;
+pub const ZOOM_MAX: f32 = 2.0;
+pub const ZOOM_STEP: f32 = 0.1;
+
+/// Clamps an editor zoom factor into [`ZOOM_MIN`, `ZOOM_MAX`], falling back to
+/// [`ZOOM_DEFAULT`] for non-finite values.
+pub fn clamp_zoom(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(ZOOM_MIN, ZOOM_MAX)
+    } else {
+        ZOOM_DEFAULT
+    }
+}
+
+/// Steps `scale` by `delta` (typically `±ZOOM_STEP`), rounded to one decimal
+/// place and clamped to [`ZOOM_MIN`, `ZOOM_MAX`].
+pub fn step_zoom(scale: f32, delta: f32) -> f32 {
+    let base = clamp_zoom(scale);
+    clamp_zoom(((base + delta) * 10.0).round() / 10.0)
+}
+
+/// Scaled typography and layout metrics for [`RichEditor`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub scale: f32,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            scale: ZOOM_DEFAULT,
+        }
+    }
+}
+
+impl Metrics {
+    pub fn new(scale: f32) -> Self {
+        Self {
+            scale: clamp_zoom(scale),
+        }
+    }
+
+    pub fn body(self) -> f32 {
+        BODY_SIZE * self.scale
+    }
+
+    pub fn body_lh(self) -> f32 {
+        BODY_LH * self.scale
+    }
+
+    pub fn mono(self) -> f32 {
+        MONO_SIZE * self.scale
+    }
+
+    pub fn mono_lh(self) -> f32 {
+        MONO_LH * self.scale
+    }
+
+    pub fn label(self) -> f32 {
+        LABEL_SIZE * self.scale
+    }
+
+    pub fn label_lh(self) -> f32 {
+        LABEL_LH * self.scale
+    }
+
+    pub fn label_icon(self) -> f32 {
+        LABEL_ICON * self.scale
+    }
+
+    pub fn label_icon_gap(self) -> f32 {
+        LABEL_ICON_GAP * self.scale
+    }
+
+    pub fn heading(self, level: u8) -> f32 {
+        heading_size(level) * self.scale
+    }
+
+    pub fn column_max(self) -> f32 {
+        COLUMN_MAX * self.scale
+    }
+
+    pub fn side_pad(self) -> f32 {
+        SIDE_PAD * self.scale
+    }
+
+    pub fn top_pad(self) -> f32 {
+        TOP_PAD * self.scale
+    }
+
+    pub fn bottom_pad(self) -> f32 {
+        BOTTOM_PAD * self.scale
+    }
+
+    pub fn blank_h(self) -> f32 {
+        BLANK_H * self.scale
+    }
+
+    pub fn rule_h(self) -> f32 {
+        RULE_H * self.scale
+    }
+
+    pub fn fence_pad(self) -> f32 {
+        FENCE_PAD * self.scale
+    }
+
+    pub fn fence_label_h(self) -> f32 {
+        FENCE_LABEL_H * self.scale
+    }
+
+    pub fn list_step(self) -> f32 {
+        LIST_STEP * self.scale
+    }
+
+    pub fn quote_step(self) -> f32 {
+        QUOTE_STEP * self.scale
+    }
+
+    pub fn callout_pad(self) -> f32 {
+        CALLOUT_PAD * self.scale
+    }
+
+    pub fn code_pad_x(self) -> f32 {
+        CODE_PAD_X * self.scale
+    }
+
+    pub fn check_size(self) -> f32 {
+        CHECK_SIZE * self.scale
+    }
+
+    pub fn bar_w(self) -> f32 {
+        BAR_W * self.scale
+    }
+
+    pub fn newline_w(self) -> f32 {
+        NEWLINE_W * self.scale
+    }
+
+    pub fn caret_w(self) -> f32 {
+        (CARET_WIDTH * self.scale).max(1.0)
+    }
+
+    pub fn px(self, base: f32) -> f32 {
+        base * self.scale
+    }
+}
 
 type Tokens = Vec<(Range<usize>, TokenKind)>;
 
@@ -193,11 +349,21 @@ impl Rect {
 /// The checkbox of a task item. `check_x` is column-relative, `text_top` is the
 /// element-local top of the item's first text row.
 pub fn checkbox_rect(col_left: f32, check_x: f32, text_top: f32, line_height: f32) -> Rect {
+    checkbox_rect_sized(col_left, check_x, text_top, line_height, CHECK_SIZE)
+}
+
+fn checkbox_rect_sized(
+    col_left: f32,
+    check_x: f32,
+    text_top: f32,
+    line_height: f32,
+    box_size: f32,
+) -> Rect {
     Rect {
         x: col_left + check_x,
-        y: text_top + (line_height - CHECK_SIZE) / 2.0,
-        w: CHECK_SIZE,
-        h: CHECK_SIZE,
+        y: text_top + (line_height - box_size) / 2.0,
+        w: box_size,
+        h: box_size,
     }
 }
 
@@ -381,6 +547,13 @@ fn hash_of(parts: &[&str]) -> u64 {
     h.finish()
 }
 
+/// Cache key for measured row heights: column width, body font family and zoom.
+fn layout_key(col_w: f32, family: &str, scale: f32) -> u64 {
+    let width_key = format!("{col_w:.2}");
+    let scale_key = format!("{scale:.4}");
+    hash_of(&[width_key.as_str(), family, scale_key.as_str()])
+}
+
 // ---------------------------------------------------------------- layout types
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -453,10 +626,10 @@ struct Plan {
 }
 
 impl Plan {
-    fn body(gap: f32, x: f32) -> Self {
+    fn body(m: Metrics, gap: f32, x: f32) -> Self {
         Plan {
-            size: BODY_SIZE,
-            lh: BODY_LH,
+            size: m.body(),
+            lh: m.body_lh(),
             mt: 0.0,
             mb: gap,
             mono: false,
@@ -472,14 +645,14 @@ impl Plan {
         }
     }
 
-    fn raw_mono(gap: f32, role: Role) -> Self {
+    fn raw_mono(m: Metrics, gap: f32, role: Role) -> Self {
         Plan {
-            size: MONO_SIZE,
-            lh: MONO_LH,
+            size: m.mono(),
+            lh: m.mono_lh(),
             mono: true,
             role,
             raw: true,
-            ..Plan::body(gap, 0.0)
+            ..Plan::body(m, gap, 0.0)
         }
     }
 }
@@ -493,7 +666,7 @@ struct Mark {
 }
 
 /// One visible source line, laid out.
-struct Row {
+pub(crate) struct Row {
     index: usize,
     /// Element-local top of the line box (margins included).
     top: f32,
@@ -513,7 +686,7 @@ struct Row {
     marks: Vec<Mark>,
     block: usize,
     /// A block widget that starts on this line (rendered, not raw).
-    widget: Option<Widget>,
+    pub(crate) widget: Option<Widget>,
     /// The widget's element (chart, picture), prepainted in prepaint.
     embed: Option<gpui::AnyElement>,
     /// Controls drawn on this row (a code fence's copy button).
@@ -549,23 +722,24 @@ struct Quads {
 
 /// What one layout pass shapes with.
 struct Frame {
-    ts: Arc<WindowTextSystem>,
+    ts: Rc<WindowTextSystem>,
     body: Font,
     mono: Font,
     theme: Theme,
     col_left: f32,
     col_w: f32,
+    metrics: Metrics,
     /// Syntax tokens per code block, as absolute source ranges.
     code: HashMap<usize, Rc<Tokens>>,
 }
 
 #[derive(Default)]
-struct LayoutState {
+pub(crate) struct LayoutState {
     shapes: ShapeCache,
     /// Hash of the column width and font the heights were measured with.
     key: u64,
     /// Measured height of each line, by line index.
-    heights: Vec<Option<f32>>,
+    pub(crate) heights: Vec<Option<f32>>,
     /// Tokens of whole code blocks, by hash of language and text.
     code: HashMap<u64, Rc<Tokens>>,
 }
@@ -576,19 +750,22 @@ struct Prepaint {
     rows: Vec<Row>,
     quads: Quads,
     theme: Theme,
+    metrics: Metrics,
+    hover_row: Option<usize>,
+    folded: Vec<usize>,
 }
 
 // ---------------------------------------------------------------- the entity
 
 pub struct RichEditor {
     focus: FocusHandle,
-    content: String,
-    model: Model,
-    blocks: Vec<Block>,
+    pub(crate) content: String,
+    pub(crate) model: Model,
+    pub(crate) blocks: Vec<Block>,
     /// Block index of every line.
-    block_of: Vec<usize>,
+    pub(crate) block_of: Vec<usize>,
     /// Byte offsets into `content`, always on a char boundary.
-    selection: Range<usize>,
+    pub(crate) selection: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
     scroll: Scroll,
@@ -607,24 +784,34 @@ pub struct RichEditor {
     typing_run: bool,
     last_bounds: Option<Bounds<Pixels>>,
     /// The rows the last paint drew, for hit-testing and IME.
-    last_rows: Vec<Row>,
+    pub(crate) last_rows: Vec<Row>,
     /// Find matches, sorted by start, in source offsets.
     search_ranges: Vec<Range<usize>>,
     search_active: Option<Range<usize>>,
     selecting: bool,
+    pub(crate) hover_resize_handle: bool,
     /// Palette id from `theme::THEMES`.
     pub theme_name: String,
     /// Whether translucent glass chrome is active (lets the parent
     /// `rounded_panel` paint the rounded card background cleanly).
     pub glass: bool,
-    layout: LayoutState,
+    zoom: f32,
+    pub(crate) layout: LayoutState,
     /// Widget state: file path, chart switch, hover, last copy.
-    widgets: rich_blocks::BlockState,
+    pub(crate) widgets: rich_blocks::BlockState,
+    /// View-local folded heading / list-item offsets and derived line visibility.
+    folds: FoldState,
+    fold_layout: FoldLayout,
+    fold_epoch: u64,
+    /// Row line index currently under the mouse pointer (for hover chevrons).
+    hover_row: Option<usize>,
     /// Called with the whole source after every edit.
     pub on_change: Option<Box<dyn Fn(&str, &mut App)>>,
     pub on_cancel: Option<Box<dyn Fn(&mut App)>>,
     /// Called with a chart or Mermaid fence's kind and source when its full-screen button is pressed.
     pub on_fullscreen: Option<Box<dyn Fn(WidgetKind, &str, &mut App)>>,
+    /// Called to show a transient non-blocking status notice (e.g. unsaved image paste).
+    pub on_notice: Option<Box<dyn Fn(&str, &mut App)>>,
     overlays: Overlays,
 }
 
@@ -654,13 +841,20 @@ impl RichEditor {
             search_ranges: Vec::new(),
             search_active: None,
             selecting: false,
+            hover_resize_handle: false,
             theme_name: "system".to_string(),
             glass: false,
+            zoom: ZOOM_DEFAULT,
             layout: LayoutState::default(),
             widgets: rich_blocks::BlockState::default(),
+            folds: FoldState::default(),
+            fold_layout: FoldLayout::default(),
+            fold_epoch: 0,
+            hover_row: None,
             on_change: None,
             on_cancel: None,
             on_fullscreen: None,
+            on_notice: None,
             overlays: Overlays::new(cx),
         };
         this.reparse();
@@ -682,8 +876,14 @@ impl RichEditor {
     /// Facts for the debug script's `state` dump, one `key=value` per line.
     pub fn state_summary(&self) -> String {
         let cursor = self.cursor();
+        let folded: Vec<String> = self
+            .fold_layout
+            .folded_lines()
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
         format!(
-            "selection={}..{}\ncursor={}\nlen={}\nlines={}\nscroll_line={}\nscroll_offset={:.1}\nundo={}\nredo={}\n",
+            "selection={}..{}\ncursor={}\nlen={}\nlines={}\nscroll_line={}\nscroll_offset={:.1}\nundo={}\nredo={}\nfolded={}\n",
             self.selection.start,
             self.selection.end,
             cursor,
@@ -693,6 +893,7 @@ impl RichEditor {
             self.scroll.offset,
             self.history.undo_len(),
             self.history.redo_len(),
+            folded.join(","),
         )
     }
 
@@ -713,6 +914,27 @@ impl RichEditor {
             self.glass = glass;
             cx.notify();
         }
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        Metrics::new(self.zoom)
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let zoom = clamp_zoom(zoom);
+        if (self.zoom - zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.zoom = zoom;
+        self.layout.heights.clear();
+        self.layout.key = 0;
+        self.desired_x = None;
+        self.overlay_on_scroll();
+        cx.notify();
     }
 
     /// The markdown file this document belongs to. Relative image paths
@@ -775,6 +997,7 @@ impl RichEditor {
         self.at_row_end = false;
         self.desired_x = None;
         self.history.clear();
+        self.folds.clear();
         self.scroll = Scroll::default();
         self.scroll_px = 0.0;
         self.follow_caret = false;
@@ -825,6 +1048,7 @@ impl RichEditor {
     pub fn select(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let start = range.start.min(self.content.len());
         let end = range.end.min(self.content.len());
+        self.unfold_for_selection(&(start..end));
         self.selection = start..end;
         self.reversed = false;
         self.at_row_end = false;
@@ -892,6 +1116,14 @@ impl RichEditor {
             return;
         }
         self.push_undo(typing);
+        self.folds.remap_through_edit(
+            &self.model,
+            &self.blocks,
+            &self.block_of,
+            &self.content,
+            edit.range.clone(),
+            edit.insert.len(),
+        );
         self.content = next;
         let len = self.content.len();
         self.selection = edit.selection.start.min(len)..edit.selection.end.min(len);
@@ -900,6 +1132,7 @@ impl RichEditor {
         self.at_row_end = false;
         self.desired_x = None;
         self.reparse();
+        self.unfold_for_selection(&self.selection.clone());
         timing::record("edit", started);
         self.overlay_after_edit(&edit, typing);
         self.follow_caret = true;
@@ -1007,7 +1240,9 @@ impl RichEditor {
             }
         }
         self.model = model;
-        self.layout.heights.clear();
+        self.folds
+            .retain_valid(&self.model, &self.blocks, &self.block_of, &self.content);
+        self.refresh_fold_layout();
         let len = self.content.len();
         self.selection = self.selection.start.min(len)..self.selection.end.min(len);
     }
@@ -1023,7 +1258,7 @@ impl RichEditor {
         }
     }
 
-    fn cursor(&self) -> usize {
+    pub(crate) fn cursor(&self) -> usize {
         if self.reversed {
             self.selection.start
         } else {
@@ -1070,6 +1305,7 @@ impl RichEditor {
         self.last_edit = None;
         self.typing_run = false;
         self.reparse();
+        self.unfold_for_selection(&self.selection.clone());
         self.follow_caret = true;
         self.notify_changed(cx);
         cx.notify();
@@ -1160,6 +1396,7 @@ impl RichEditor {
                 self.selection = self.selection.end..self.selection.start;
             }
         } else {
+            self.unfold_for_selection(&(offset..offset));
             self.selection = offset..offset;
             self.reversed = false;
         }
@@ -1174,6 +1411,7 @@ impl RichEditor {
 
     fn set_selection(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let range = self.leave_table(range, cx);
+        self.unfold_for_selection(&range);
         self.typing_run = false;
         self.selection = range;
         self.reversed = false;
@@ -1201,23 +1439,23 @@ impl RichEditor {
 
     /// How line `i` is drawn. Block markers are never text: the plan decides
     /// the decoration instead.
-    fn plan(&self, i: usize, line: &Line, touched: bool, block_touched: bool) -> Plan {
+    fn plan(&self, i: usize, line: &Line, touched: bool, block_touched: bool, m: Metrics) -> Plan {
         let next = self.model.lines.get(i + 1).map(|l| &l.kind);
-        let gap = gap_after(&line.kind, next);
+        let gap = gap_after(&line.kind, next) * m.scale;
         match &line.kind {
             LineKind::Blank => Plan {
-                collapsed: Some(BLANK_H),
-                ..Plan::body(0.0, 0.0)
+                collapsed: Some(m.blank_h()),
+                ..Plan::body(m, 0.0, 0.0)
             },
-            LineKind::Paragraph => Plan::body(gap, 0.0),
+            LineKind::Paragraph => Plan::body(m, gap, 0.0),
             LineKind::Heading(level) => {
                 let level = (*level).clamp(1, 6);
-                let size = heading_size(level);
+                let size = m.heading(level);
                 Plan {
                     size,
                     lh: size * 1.3,
-                    mt: if level <= 2 { 10.0 } else { 6.0 },
-                    mb: 8.0,
+                    mt: m.px(if level <= 2 { 10.0 } else { 6.0 }),
+                    mb: m.px(8.0),
                     bold: true,
                     role: Role::Heading(level),
                     deco: if level <= 2 {
@@ -1225,16 +1463,16 @@ impl RichEditor {
                     } else {
                         Deco::None
                     },
-                    ..Plan::body(0.0, 0.0)
+                    ..Plan::body(m, 0.0, 0.0)
                 }
             }
             LineKind::SetextUnderline => {
                 if touched {
-                    Plan::raw_mono(gap, Role::Muted)
+                    Plan::raw_mono(m, gap, Role::Muted)
                 } else {
                     Plan {
                         collapsed: Some(0.0),
-                        ..Plan::body(0.0, 0.0)
+                        ..Plan::body(m, 0.0, 0.0)
                     }
                 }
             }
@@ -1246,7 +1484,7 @@ impl RichEditor {
                 Plan {
                     role: Role::Quote,
                     deco: Deco::Quote(depth),
-                    ..Plan::body(gap, depth as f32 * QUOTE_STEP + 6.0)
+                    ..Plan::body(m, gap, depth as f32 * m.quote_step() + m.px(6.0))
                 }
             }
             LineKind::Quote {
@@ -1260,21 +1498,21 @@ impl RichEditor {
                     .is_empty();
                 if first && no_title {
                     if touched {
-                        Plan::raw_mono(gap, Role::Muted)
+                        Plan::raw_mono(m, gap, Role::Muted)
                     } else {
                         Plan {
-                            size: LABEL_SIZE,
-                            lh: LABEL_LH,
-                            mt: 8.0,
-                            mb: 2.0,
+                            size: m.label(),
+                            lh: m.label_lh(),
+                            mt: m.px(8.0),
+                            mb: m.px(2.0),
                             bold: true,
                             role: Role::Label(*kind),
                             label: Some(*kind),
-                            ..Plan::body(0.0, CALLOUT_PAD)
+                            ..Plan::body(m, 0.0, m.callout_pad())
                         }
                     }
                 } else {
-                    Plan::body(gap, CALLOUT_PAD)
+                    Plan::body(m, gap, m.callout_pad())
                 }
             }
             LineKind::ListItem {
@@ -1290,67 +1528,67 @@ impl RichEditor {
                         None if *ordered => ListMark::Number(level, *number),
                         None => ListMark::Bullet(level),
                     },
-                    ..Plan::body(gap, level as f32 * LIST_STEP + LIST_STEP)
+                    ..Plan::body(m, gap, level as f32 * m.list_step() + m.list_step())
                 }
             }
             LineKind::ListContinuation { indent } => {
-                Plan::body(gap, *indent as f32 * LIST_STEP + LIST_STEP)
+                Plan::body(m, gap, *indent as f32 * m.list_step() + m.list_step())
             }
             LineKind::FenceOpen { lang: _ } => {
                 if block_touched {
                     Plan {
                         role: Role::Muted,
-                        x: CODE_PAD_X,
+                        x: m.code_pad_x(),
                         code: false,
-                        ..Plan::raw_mono(gap, Role::Muted)
+                        ..Plan::raw_mono(m, gap, Role::Muted)
                     }
                 } else {
                     // Room for the language label and the copy button.
                     Plan {
-                        collapsed: Some(FENCE_LABEL_H),
-                        ..Plan::body(0.0, CODE_PAD_X)
+                        collapsed: Some(m.fence_label_h()),
+                        ..Plan::body(m, 0.0, m.code_pad_x())
                     }
                 }
             }
             LineKind::FenceClose => {
                 if block_touched {
-                    Plan::raw_mono(gap, Role::Muted)
+                    Plan::raw_mono(m, gap, Role::Muted)
                 } else {
                     Plan {
-                        collapsed: Some(FENCE_PAD),
-                        ..Plan::body(0.0, CODE_PAD_X)
+                        collapsed: Some(m.fence_pad()),
+                        ..Plan::body(m, 0.0, m.code_pad_x())
                     }
                 }
             }
             LineKind::CodeLine | LineKind::IndentedCode => Plan {
-                size: MONO_SIZE,
-                lh: MONO_LH,
+                size: m.mono(),
+                lh: m.mono_lh(),
                 mono: true,
                 role: Role::Code,
                 code: true,
-                ..Plan::body(gap, CODE_PAD_X)
+                ..Plan::body(m, gap, m.code_pad_x())
             },
             LineKind::Rule => {
                 if touched {
-                    Plan::raw_mono(gap, Role::Muted)
+                    Plan::raw_mono(m, gap, Role::Muted)
                 } else {
                     Plan {
-                        collapsed: Some(RULE_H),
+                        collapsed: Some(m.rule_h()),
                         deco: Deco::Rule,
-                        ..Plan::body(0.0, 0.0)
+                        ..Plan::body(m, 0.0, 0.0)
                     }
                 }
             }
             // Block widgets (tables, images, cards) replace these arms. Until
             // then their source is shown in monospace.
             LineKind::TableHeader | LineKind::TableDelimiter | LineKind::TableRow => {
-                Plan::raw_mono(gap, Role::Code)
+                Plan::raw_mono(m, gap, Role::Code)
             }
-            LineKind::Html => Plan::raw_mono(gap, Role::Muted),
+            LineKind::Html => Plan::raw_mono(m, gap, Role::Muted),
             // Front matter sits on a bordered panel, so its text is inset.
             LineKind::FrontMatter => Plan {
-                x: CODE_PAD_X,
-                ..Plan::raw_mono(gap, Role::Muted)
+                x: m.code_pad_x(),
+                ..Plan::raw_mono(m, gap, Role::Muted)
             },
         }
     }
@@ -1478,11 +1716,12 @@ impl RichEditor {
         if let Some((lines, kind)) = self.rendered_widget(i) {
             return self.widget_row(f, i, lines, kind, top);
         }
+        let m = f.metrics;
         let line = self.model.lines[i].clone();
         let touched = touches(&self.selection, &line.range);
         let block = self.block_of[i];
         let block_touched = self.block_touched(block);
-        let plan = self.plan(i, &line, touched, block_touched);
+        let plan = self.plan(i, &line, touched, block_touched, m);
         let caret = touched.then(|| self.selection.clone());
         let disp = self.display_for(&line, &plan, caret);
         let runs = if plan.code {
@@ -1517,10 +1756,10 @@ impl RichEditor {
                     1 => "◦",
                     _ => "▪",
                 };
-                let p = self.shape_mark(f, glyph, BODY_SIZE, BODY_LH, Role::Muted);
+                let p = self.shape_mark(f, glyph, m.body(), m.body_lh(), Role::Muted);
                 let x = f.col_left
-                    + level as f32 * LIST_STEP
-                    + (LIST_STEP - 4.0 - text_width(&p)) / 2.0;
+                    + level as f32 * m.list_step()
+                    + (m.list_step() - m.px(4.0) - text_width(&p)) / 2.0;
                 marks.push(Mark {
                     para: p,
                     x,
@@ -1528,8 +1767,11 @@ impl RichEditor {
                 });
             }
             ListMark::Number(level, number) => {
-                let p = self.shape_mark(f, &format!("{number}."), BODY_SIZE, BODY_LH, Role::Muted);
-                let x = f.col_left + level as f32 * LIST_STEP + LIST_STEP - 4.0 - text_width(&p);
+                let p =
+                    self.shape_mark(f, &format!("{number}."), m.body(), m.body_lh(), Role::Muted);
+                let x = f.col_left + level as f32 * m.list_step() + m.list_step()
+                    - m.px(4.0)
+                    - text_width(&p);
                 marks.push(Mark {
                     para: p,
                     x,
@@ -1537,31 +1779,58 @@ impl RichEditor {
                 });
             }
             ListMark::Check(level, done) => {
-                let rect = checkbox_rect(
+                let rect = checkbox_rect_sized(
                     f.col_left,
-                    level as f32 * LIST_STEP + 2.0,
+                    level as f32 * m.list_step() + m.px(2.0),
                     text_top,
                     plan.lh,
+                    m.check_size(),
                 );
                 check = Some((done, rect));
             }
         }
         if let LineKind::FenceOpen { lang } = &line.kind {
             if plan.collapsed.is_some() {
-                if !lang.is_empty() {
-                    let p = self.shape_mark(f, lang, LABEL_SIZE, LABEL_LH, Role::Muted);
-                    marks.push(Mark {
-                        para: p,
-                        x: f.col_left + CODE_PAD_X,
-                        y: top + 4.0,
-                    });
-                }
                 let hover = self.widgets.hover;
-                let copy = {
+                let (lang_btn, copy) = {
                     let mut ctx = self.block_ctx(f, hover);
-                    rich_blocks::copy_button(&mut ctx, i, top)
+                    (
+                        rich_blocks::lang_button(&mut ctx, i, lang, top),
+                        rich_blocks::copy_button(&mut ctx, i, top),
+                    )
                 };
+                buttons.push(lang_btn);
                 buttons.push(copy);
+            }
+        }
+        if self.fold_layout.fold_range(i).is_some() {
+            let folded = self.fold_layout.is_folded(i);
+            let chevron_size = 18.0;
+            let gx = (f.col_left - chevron_size - 4.0).max(2.0);
+            let gy = text_top + (plan.lh - chevron_size) / 2.0;
+            let hover = self.widgets.hover;
+            let chevron = {
+                let mut ctx = self.block_ctx(f, hover);
+                rich_blocks::fold_button(&mut ctx, i, gx, gy, chevron_size, folded)
+            };
+            buttons.push(chevron);
+            if folded {
+                let count = self.fold_layout.hidden_count(i);
+                let hint = if count == 1 {
+                    "…  1 line".to_string()
+                } else {
+                    format!("…  {count} lines")
+                };
+                let p = self.shape_mark(f, &hint, LABEL_SIZE, LABEL_LH, Role::Muted);
+                let (last_r, end_x) = para.caret_row_x(para.len(), false);
+                let mx =
+                    (text_x + end_x + 8.0).min((f.col_left + f.col_w - text_width(&p)).max(text_x));
+                let my = text_top + last_r as f32 * plan.lh + (plan.lh - LABEL_LH) / 2.0;
+                marks.push(Mark {
+                    para: p,
+                    x: mx,
+                    y: my,
+                });
             }
         }
 
@@ -1623,7 +1892,7 @@ impl RichEditor {
     ) -> Row {
         let line = self.model.lines[i].clone();
         let block = self.block_of[i];
-        let para = self.shape_mark(f, "", BODY_SIZE, BODY_LH, Role::Body);
+        let para = self.shape_mark(f, "", f.metrics.body(), f.metrics.body_lh(), Role::Body);
         if i != lines.start {
             return Row {
                 index: i,
@@ -1702,11 +1971,13 @@ impl RichEditor {
             theme: &f.theme,
             col_left: f.col_left,
             col_w: f.col_w,
+            scale: f.metrics.scale,
             base: self.widgets.file_path.as_deref(),
             dims: &mut self.widgets.dims,
             hover,
             copied,
             selection: self.selection.clone(),
+            image_resize: self.widgets.image_resize,
         }
     }
 
@@ -1733,7 +2004,8 @@ impl RichEditor {
     }
 
     fn frame(&self, window: &Window, width: f32) -> Frame {
-        let col_w = (width - 2.0 * SIDE_PAD).clamp(120.0, COLUMN_MAX);
+        let metrics = self.metrics();
+        let col_w = (width - 2.0 * metrics.side_pad()).clamp(120.0, metrics.column_max());
         Frame {
             ts: window.text_system().clone(),
             body: window.text_style().font(),
@@ -1741,12 +2013,19 @@ impl RichEditor {
             theme: Theme::for_name(&self.theme_name, window.appearance()),
             col_left: ((width - col_w) / 2.0).max(0.0),
             col_w,
+            metrics,
             code: HashMap::new(),
         }
     }
 
     /// Height of line `line` in px, from the cache or by building its row.
     fn line_height_px(&mut self, f: &mut Frame, line: usize) -> f32 {
+        if self.fold_layout.is_hidden(line) {
+            if let Some(slot) = self.layout.heights.get_mut(line) {
+                *slot = Some(0.0);
+            }
+            return 0.0;
+        }
         if let Some(Some(height)) = self.layout.heights.get(line) {
             return *height;
         }
@@ -1787,11 +2066,11 @@ impl RichEditor {
             };
             return;
         }
-        let mut below = TOP_PAD + caret_bottom - self.scroll.offset;
+        let mut below = f.metrics.top_pad() + caret_bottom - self.scroll.offset;
         for above in self.scroll.line..line {
             below += self.line_height_px(f, above);
         }
-        let limit = self.view_height - BOTTOM_PAD;
+        let limit = self.view_height - f.metrics.bottom_pad();
         if below > limit {
             self.scroll_down(f, below - limit);
         }
@@ -1803,8 +2082,18 @@ impl RichEditor {
     fn walk(&mut self, f: &mut Frame) -> (Vec<Row>, f32, bool) {
         let mut rows = Vec::new();
         let mut i = self.scroll.line;
-        let mut top = TOP_PAD - self.scroll.offset;
+        let mut top = f.metrics.top_pad() - self.scroll.offset;
         loop {
+            if self.fold_layout.is_hidden(i) {
+                if let Some(slot) = self.layout.heights.get_mut(i) {
+                    *slot = Some(0.0);
+                }
+                if i + 1 >= self.model.lines.len() {
+                    return (rows, top, true);
+                }
+                i += 1;
+                continue;
+            }
             let row = self.build_row(f, i, top);
             if let Some(slot) = self.layout.heights.get_mut(i) {
                 *slot = Some(row.height);
@@ -1827,8 +2116,8 @@ impl RichEditor {
         self.view_height = height;
         self.view_width = width;
         let mut f = self.frame(window, width);
-        let width_key = format!("{:.2}", f.col_w);
-        let key = hash_of(&[width_key.as_str(), f.body.family.as_ref()]);
+        let key = layout_key(f.col_w, f.body.family.as_ref(), f.metrics.scale)
+            .wrapping_add(self.fold_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         if self.layout.key != key {
             self.layout.key = key;
             self.layout.heights.clear();
@@ -1843,6 +2132,14 @@ impl RichEditor {
                 offset: 0.0,
             };
         }
+        if self.fold_layout.is_hidden(self.scroll.line) {
+            self.scroll = Scroll {
+                line: self
+                    .fold_layout
+                    .nearest_visible_at_or_before(self.scroll.line),
+                offset: 0.0,
+            };
+        }
         if std::mem::take(&mut self.follow_caret) {
             self.follow_caret_now(&mut f);
         }
@@ -1852,13 +2149,21 @@ impl RichEditor {
         } else if delta < 0.0 {
             self.scroll_up(&mut f, -delta);
         }
+        if self.fold_layout.is_hidden(self.scroll.line) {
+            self.scroll = Scroll {
+                line: self
+                    .fold_layout
+                    .nearest_visible_at_or_before(self.scroll.line),
+                offset: 0.0,
+            };
+        }
         let top_height = self.line_height_px(&mut f, self.scroll.line);
         self.scroll.offset = self.scroll.offset.clamp(0.0, top_height);
 
         let (rows, bottom, ended) = self.walk(&mut f);
         // Near the end the view can show empty space below the last line; pull
         // the top back so the document ends on the bottom padding.
-        let slack = self.view_height - BOTTOM_PAD - bottom;
+        let slack = self.view_height - f.metrics.bottom_pad() - bottom;
         let rows = if ended && slack > 0.0 && (self.scroll.line > 0 || self.scroll.offset > 0.0) {
             self.scroll_up(&mut f, slack);
             self.walk(&mut f).0
@@ -1918,7 +2223,14 @@ impl RichEditor {
     }
 
     /// Selection, search, decoration and caret quads for the laid-out rows.
-    fn quads(&self, rows: &[Row], panels: &[Panel], bounds: Bounds<Pixels>, t: &Theme) -> Quads {
+    fn quads(
+        &self,
+        rows: &[Row],
+        panels: &[Panel],
+        bounds: Bounds<Pixels>,
+        t: &Theme,
+        m: Metrics,
+    ) -> Quads {
         let mut q = Quads::default();
         let at = |x: f32, y: f32| point(bounds.left() + px(x), bounds.top() + px(y));
         let rect_bounds = |r: Rect| Bounds::new(at(r.x, r.y), size(px(r.w), px(r.h)));
@@ -1952,7 +2264,7 @@ impl RichEditor {
                         BorderStyle::default(),
                     ));
                     q.panels.push(fill(
-                        Bounds::new(at(p.rect.x, p.rect.y), size(px(BAR_W), px(p.rect.h))),
+                        Bounds::new(at(p.rect.x, p.rect.y), size(px(m.bar_w()), px(p.rect.h))),
                         colour,
                     ));
                 }
@@ -1985,7 +2297,7 @@ impl RichEditor {
                     q.selection.push(fill(
                         Bounds::new(
                             point(origin.x + at_end.x, origin.y + at_end.y),
-                            size(px(NEWLINE_W), row.para.line_height()),
+                            size(px(m.newline_w()), row.para.line_height()),
                         ),
                         t.selection,
                     ));
@@ -2021,7 +2333,7 @@ impl RichEditor {
                 Deco::None => {}
                 Deco::Rule => q.decor.push(fill(
                     Bounds::new(
-                        at(row.col_left, row.top + RULE_H / 2.0 - 0.5),
+                        at(row.col_left, row.top + m.rule_h() / 2.0 - 0.5),
                         size(px(row.col_w), px(1.0)),
                     ),
                     t.border,
@@ -2030,8 +2342,8 @@ impl RichEditor {
                     for d in 0..depth {
                         q.decor.push(fill(
                             Bounds::new(
-                                at(row.col_left + d as f32 * QUOTE_STEP, row.top),
-                                size(px(BAR_W), px(row.height)),
+                                at(row.col_left + d as f32 * m.quote_step(), row.top),
+                                size(px(m.bar_w()), px(row.height)),
                             ),
                             t.accent,
                         ));
@@ -2039,7 +2351,7 @@ impl RichEditor {
                 }
                 Deco::HeadingRule => q.decor.push(fill(
                     Bounds::new(
-                        at(row.col_left, row.text_top + row.para.height() + 3.0),
+                        at(row.col_left, row.text_top + row.para.height() + m.px(3.0)),
                         size(px(row.col_w), px(1.0)),
                     ),
                     t.border,
@@ -2057,9 +2369,11 @@ impl RichEditor {
                         t.accent,
                         BorderStyle::default(),
                     ));
+                    let dot = (1.8 * m.scale).max(1.2);
+                    let half = dot / 2.0;
                     for (x, y) in tick_points(rect) {
                         q.decor.push(fill(
-                            Bounds::new(at(x - 0.9, y - 0.9), size(px(1.8), px(1.8))),
+                            Bounds::new(at(x - half, y - half), size(px(dot), px(dot))),
                             t.bg,
                         ));
                     }
@@ -2106,7 +2420,7 @@ impl RichEditor {
                     idx,
                     self.at_row_end,
                     t.cursor,
-                    px(CARET_WIDTH),
+                    px(m.caret_w()),
                 ));
             }
         }
@@ -2130,10 +2444,8 @@ impl RichEditor {
                 let (i2, end) = row.para.index_at_row(r - 1, x - row.text_x);
                 return Some((self.source_of(&row, i2), end));
             }
-            if line == 0 {
-                return None;
-            }
-            let prev = self.build_row(&mut f, line - 1, 0.0);
+            let prev_line = self.fold_layout.prev_visible(line)?;
+            let prev = self.build_row(&mut f, prev_line, 0.0);
             if let Some(w) = &prev.widget {
                 if let rich_blocks::Body::Table(tb) = &w.body {
                     let last_r = tb.cells.len().saturating_sub(1);
@@ -2158,10 +2470,8 @@ impl RichEditor {
                 let (i2, end) = row.para.index_at_row(r + 1, x - row.text_x);
                 return Some((self.source_of(&row, i2), end));
             }
-            if line + 1 >= self.model.lines.len() {
-                return None;
-            }
-            let next = self.build_row(&mut f, line + 1, 0.0);
+            let next_line = self.fold_layout.next_visible(line)?;
+            let next = self.build_row(&mut f, next_line, 0.0);
             if let Some(w) = &next.widget {
                 if let rich_blocks::Body::Table(tb) = &w.body {
                     let cols = tb.col_edges.len().saturating_sub(1);
@@ -2234,13 +2544,14 @@ impl RichEditor {
                             return;
                         }
                         crate::rich_table::NavAction::LeaveBefore(target_line) => {
-                            let target = self.model.lines[target_line].range.end;
+                            let target = self.table_leave_before_offset(target_line);
                             self.place(target, false, false, false, cx);
                             return;
                         }
                         crate::rich_table::NavAction::LeaveAfter(target_line) => {
-                            let target = self.model.lines[target_line].range.start;
-                            self.place(target, false, false, false, cx);
+                            if let Some(target) = self.table_leave_after_offset(target_line) {
+                                self.place(target, false, false, false, cx);
+                            }
                             return;
                         }
                         crate::rich_table::NavAction::InsertLineBefore(at) => {
@@ -2272,7 +2583,10 @@ impl RichEditor {
             }
         }
         let target = self.vertical_target(window, delta);
-        if delta > 0 && !extend {
+        if delta > 0
+            && !extend
+            && self.fold_layout.last_visible() == self.model.lines.len().saturating_sub(1)
+        {
             // Down onto a closing fence or rule that ends the document: give
             // it a line after, and move there.
             if let Some(edit) = rich_ops::ensure_trailing_line(&self.content) {
@@ -2403,8 +2717,9 @@ impl RichEditor {
                 crate::rich_table::nav_escape(&self.content, lines, self.model.lines.len());
             match action {
                 crate::rich_table::NavAction::LeaveAfter(target_line) => {
-                    let target = self.model.lines[target_line].range.start;
-                    self.place(target, false, false, false, cx);
+                    if let Some(target) = self.table_leave_after_offset(target_line) {
+                        self.place(target, false, false, false, cx);
+                    }
                     return;
                 }
                 crate::rich_table::NavAction::InsertLineAfter(at) => {
@@ -2478,7 +2793,7 @@ impl RichEditor {
                             return;
                         }
                         crate::rich_table::NavAction::LeaveBefore(target_line) => {
-                            let target = self.model.lines[target_line].range.end;
+                            let target = self.table_leave_before_offset(target_line);
                             self.place(target, false, false, false, cx);
                             return;
                         }
@@ -2500,7 +2815,9 @@ impl RichEditor {
             }
             let prev = self.prev_boundary(self.cursor());
             let target = clamp_out_of_marker(&self.model, prev, false);
-            self.place(target, false, false, false, cx);
+            if let Some(target) = self.skip_hidden_backward(target) {
+                self.place(target, false, false, false, cx);
+            }
         } else {
             let start = self.selection.start;
             self.place(start, false, false, false, cx);
@@ -2530,8 +2847,9 @@ impl RichEditor {
                             return;
                         }
                         crate::rich_table::NavAction::LeaveAfter(target_line) => {
-                            let target = self.model.lines[target_line].range.start;
-                            self.place(target, false, false, false, cx);
+                            if let Some(target) = self.table_leave_after_offset(target_line) {
+                                self.place(target, false, false, false, cx);
+                            }
                             return;
                         }
                         crate::rich_table::NavAction::InsertLineAfter(at) => {
@@ -2552,7 +2870,9 @@ impl RichEditor {
             }
             let next = self.next_boundary(self.cursor());
             let target = clamp_out_of_marker(&self.model, next, true);
-            self.place(target, false, false, false, cx);
+            if let Some(target) = self.skip_hidden_forward(target) {
+                self.place(target, false, false, false, cx);
+            }
         } else {
             let end = self.selection.end;
             self.place(end, false, false, false, cx);
@@ -2584,7 +2904,9 @@ impl RichEditor {
         }
         let prev = self.prev_boundary(self.cursor());
         let target = clamp_out_of_marker(&self.model, prev, false);
-        self.place(target, false, true, false, cx);
+        if let Some(target) = self.skip_hidden_backward(target) {
+            self.place(target, false, true, false, cx);
+        }
     }
 
     fn act_select_right(
@@ -2616,19 +2938,89 @@ impl RichEditor {
         }
         let next = self.next_boundary(self.cursor());
         let target = clamp_out_of_marker(&self.model, next, true);
-        self.place(target, false, true, false, cx);
+        if let Some(target) = self.skip_hidden_forward(target) {
+            self.place(target, false, true, false, cx);
+        }
+    }
+
+    fn word_left(&mut self, cx: &mut Context<Self>) {
+        let target = editor::prev_word(&self.content, self.cursor());
+        let target = clamp_out_of_marker(&self.model, target, false);
+        if let Some(target) = self.skip_hidden_backward(target) {
+            self.place(target, false, false, false, cx);
+        }
+    }
+
+    fn word_right(&mut self, cx: &mut Context<Self>) {
+        let target = editor::next_word(&self.content, self.cursor());
+        let target = clamp_out_of_marker(&self.model, target, true);
+        if let Some(target) = self.skip_hidden_forward(target) {
+            self.place(target, false, false, false, cx);
+        }
     }
 
     fn act_word_left(&mut self, _: &editor::WordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        let target = editor::prev_word(&self.content, self.cursor());
-        let target = clamp_out_of_marker(&self.model, target, false);
-        self.place(target, false, false, false, cx);
+        self.word_left(cx);
     }
 
     fn act_word_right(&mut self, _: &editor::WordRight, _: &mut Window, cx: &mut Context<Self>) {
-        let target = editor::next_word(&self.content, self.cursor());
-        let target = clamp_out_of_marker(&self.model, target, true);
-        self.place(target, false, false, false, cx);
+        self.word_right(cx);
+    }
+
+    fn act_table_move_row_up(
+        &mut self,
+        _: &TableMoveRowUp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_table() {
+            let edit = rich_ops::table_move_row(&self.content, self.selection.clone(), -1);
+            self.run(edit, cx);
+        }
+    }
+
+    fn act_table_move_row_down(
+        &mut self,
+        _: &TableMoveRowDown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_table() {
+            let edit = rich_ops::table_move_row(&self.content, self.selection.clone(), 1);
+            self.run(edit, cx);
+        }
+    }
+
+    fn act_table_move_col_left(
+        &mut self,
+        _: &TableMoveColLeft,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_table() {
+            let edit = rich_ops::table_move_col(&self.content, self.selection.clone(), -1);
+            self.run(edit, cx);
+            return;
+        }
+        if crate::platform::Os::current() == crate::platform::Os::Mac {
+            self.word_left(cx);
+        }
+    }
+
+    fn act_table_move_col_right(
+        &mut self,
+        _: &TableMoveColRight,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_table() {
+            let edit = rich_ops::table_move_col(&self.content, self.selection.clone(), 1);
+            self.run(edit, cx);
+            return;
+        }
+        if crate::platform::Os::current() == crate::platform::Os::Mac {
+            self.word_right(cx);
+        }
     }
 
     fn act_select_word_left(
@@ -2639,7 +3031,9 @@ impl RichEditor {
     ) {
         let target = editor::prev_word(&self.content, self.cursor());
         let target = clamp_out_of_marker(&self.model, target, false);
-        self.place(target, false, true, false, cx);
+        if let Some(target) = self.skip_hidden_backward(target) {
+            self.place(target, false, true, false, cx);
+        }
     }
 
     fn act_select_word_right(
@@ -2650,7 +3044,9 @@ impl RichEditor {
     ) {
         let target = editor::next_word(&self.content, self.cursor());
         let target = clamp_out_of_marker(&self.model, target, true);
-        self.place(target, false, true, false, cx);
+        if let Some(target) = self.skip_hidden_forward(target) {
+            self.place(target, false, true, false, cx);
+        }
     }
 
     fn act_up(&mut self, _: &editor::Up, window: &mut Window, cx: &mut Context<Self>) {
@@ -2711,12 +3107,18 @@ impl RichEditor {
     }
 
     fn act_doc_end(&mut self, _: &editor::DocEnd, _: &mut Window, cx: &mut Context<Self>) {
-        // A closing fence, rule or table at the end gets a line after it, so
-        // the caret never lands on the block's last line.
-        if let Some(edit) = rich_ops::ensure_trailing_line(&self.content) {
-            self.apply_edit(edit, cx);
+        let last_vis = self.fold_layout.last_visible();
+        if last_vis == self.model.lines.len().saturating_sub(1) {
+            // A closing fence, rule or table at the end gets a line after it, so
+            // the caret never lands on the block's last line.
+            if let Some(edit) = rich_ops::ensure_trailing_line(&self.content) {
+                self.apply_edit(edit, cx);
+            }
+            self.place(self.content.len(), false, false, false, cx);
+        } else {
+            let end = self.model.lines[last_vis].range.end;
+            self.place(end, false, false, false, cx);
         }
-        self.place(self.content.len(), false, false, false, cx);
     }
 
     fn act_select_doc_start(
@@ -2746,10 +3148,39 @@ impl RichEditor {
     }
 
     fn act_paste(&mut self, _: &editor::Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if self.try_paste_image(cx) {
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        let text = normalise_newlines(&text);
+        let text = self.maybe_html_paste(&text);
+        self.paste_text(&text, cx);
+    }
+
+    fn act_paste_plain(&mut self, _: &editor::PastePlain, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        self.paste_text(&text, cx);
+    }
+
+    fn maybe_html_paste(&self, plain: &str) -> String {
+        if self.in_table() || self.in_code_block() {
+            return plain.to_string();
+        }
+        let html = crate::clipboard_html::clipboard_html();
+        resolve_paste_text(&self.model, self.cursor(), plain, html.as_deref())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_paste_html(&mut self, html: &str, plain: &str, cx: &mut Context<Self>) {
+        let text = resolve_paste_text(&self.model, self.cursor(), plain, Some(html));
+        self.paste_text(&text, cx);
+    }
+
+    fn paste_text(&mut self, raw_text: &str, cx: &mut Context<Self>) {
+        let text = normalise_newlines(raw_text);
         let sel = self.selection.clone();
         if self.in_table() {
             let clean = crate::rich_table::sanitize_cell_text(&text);
@@ -2852,10 +3283,231 @@ impl RichEditor {
         self.toggle_quote(cx);
     }
 
+    fn act_fold(&mut self, _: &Fold, _: &mut Window, cx: &mut Context<Self>) {
+        self.fold_at_caret(cx);
+    }
+
+    fn act_unfold(&mut self, _: &Unfold, _: &mut Window, cx: &mut Context<Self>) {
+        self.unfold_at_caret(cx);
+    }
+
+    fn act_fold_all(&mut self, _: &FoldAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.fold_all(cx);
+    }
+
+    fn act_unfold_all(&mut self, _: &UnfoldAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.unfold_all(cx);
+    }
+
+    // ---- folding ----------------------------------------------------------
+
+    fn refresh_fold_layout(&mut self) {
+        self.fold_layout = FoldLayout::compute(
+            &self.model,
+            &self.blocks,
+            &self.block_of,
+            &self.content,
+            &self.folds,
+        );
+        self.fold_epoch = self.fold_epoch.wrapping_add(1);
+        self.layout.heights.clear();
+    }
+
+    fn fold_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(range) = self.fold_layout.fold_range(line) else {
+            return;
+        };
+        let start_byte = self.model.lines[line].range.start;
+        if !self.folds.insert_offset(start_byte) {
+            return;
+        }
+        self.refresh_fold_layout();
+        let caret_line = self.line_of(self.cursor());
+        if range.contains(&caret_line)
+            || !self
+                .fold_layout
+                .folds_covering_selection(&self.model, &self.selection)
+                .is_empty()
+        {
+            let end = self.model.lines[line].range.end;
+            self.selection = end..end;
+            self.reversed = false;
+            self.at_row_end = false;
+            self.desired_x = None;
+            self.follow_caret = true;
+        }
+        cx.notify();
+    }
+
+    fn unfold_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(l) = self.model.lines.get(line) else {
+            return;
+        };
+        if self.folds.remove_offset(l.range.start) {
+            self.refresh_fold_layout();
+            cx.notify();
+        }
+    }
+
+    fn toggle_fold_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        if self.fold_layout.is_folded(line) {
+            self.unfold_line(line, cx);
+        } else {
+            self.fold_line(line, cx);
+        }
+    }
+
+    pub fn fold_at_caret(&mut self, cx: &mut Context<Self>) {
+        let caret_line = self.line_of(self.cursor());
+        if let Some(target) = self.fold_layout.fold_target_at(caret_line) {
+            self.fold_line(target, cx);
+        }
+    }
+
+    pub fn unfold_at_caret(&mut self, cx: &mut Context<Self>) {
+        let caret_line = self.line_of(self.cursor());
+        let targets = self.fold_layout.unfold_targets_at(caret_line);
+        let mut changed = false;
+        for h in targets {
+            if let Some(l) = self.model.lines.get(h) {
+                changed |= self.folds.remove_offset(l.range.start);
+            }
+        }
+        if changed {
+            self.refresh_fold_layout();
+            cx.notify();
+        }
+    }
+
+    pub fn fold_all(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for h in self.fold_layout.foldable_lines() {
+            changed |= self.folds.insert_offset(self.model.lines[h].range.start);
+        }
+        if !changed {
+            return;
+        }
+        self.refresh_fold_layout();
+        if !self
+            .fold_layout
+            .folds_covering_selection(&self.model, &self.selection)
+            .is_empty()
+        {
+            let vis = self
+                .fold_layout
+                .nearest_visible_at_or_before(self.line_of(self.cursor()));
+            let end = self.model.lines[vis].range.end;
+            self.selection = end..end;
+            self.reversed = false;
+            self.at_row_end = false;
+            self.desired_x = None;
+            self.follow_caret = true;
+        }
+        cx.notify();
+    }
+
+    pub fn unfold_all(&mut self, cx: &mut Context<Self>) {
+        if !self.folds.is_empty() {
+            self.folds.clear();
+            self.refresh_fold_layout();
+            cx.notify();
+        }
+    }
+
+    fn unfold_for_selection(&mut self, range: &Range<usize>) -> bool {
+        let hits = self
+            .fold_layout
+            .folds_covering_selection(&self.model, range);
+        if hits.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for h in hits {
+            if let Some(l) = self.model.lines.get(h) {
+                changed |= self.folds.remove_offset(l.range.start);
+            }
+        }
+        if changed {
+            self.refresh_fold_layout();
+        }
+        changed
+    }
+
+    fn skip_hidden_backward(&self, offset: usize) -> Option<usize> {
+        let line = self.line_of(offset);
+        if !self.fold_layout.is_hidden(line) {
+            return Some(offset);
+        }
+        let vis = self.fold_layout.prev_visible(line)?;
+        Some(self.model.lines[vis].range.end)
+    }
+
+    fn skip_hidden_forward(&self, offset: usize) -> Option<usize> {
+        let line = self.line_of(offset);
+        if !self.fold_layout.is_hidden(line) {
+            return Some(offset);
+        }
+        let vis = self.fold_layout.next_visible(line)?;
+        Some(clamp_out_of_marker(
+            &self.model,
+            self.model.lines[vis].range.start,
+            true,
+        ))
+    }
+
+    fn table_leave_before_offset(&self, target_line: usize) -> usize {
+        let vis = self.fold_layout.nearest_visible_at_or_before(target_line);
+        self.model.lines[vis].range.end
+    }
+
+    fn table_leave_after_offset(&self, target_line: usize) -> Option<usize> {
+        if self.fold_layout.is_hidden(target_line) {
+            let vis = self.fold_layout.next_visible(target_line)?;
+            Some(self.model.lines[vis].range.start)
+        } else {
+            Some(self.model.lines[target_line].range.start)
+        }
+    }
+
+    fn hover_row_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let (_, y) = self.local(position)?;
+        self.last_rows
+            .iter()
+            .find(|row| {
+                !row.widget_part && row.height > 0.0 && y >= row.top && y < row.top + row.height
+            })
+            .map(|row| row.index)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn test_fold_action(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        if name == "fold-all" {
+            self.fold_all(cx);
+            return true;
+        }
+        if name == "unfold-all" {
+            self.unfold_all(cx);
+            return true;
+        }
+        if let Some(arg) = name.strip_prefix("fold ") {
+            if let Ok(line) = arg.trim().parse::<usize>() {
+                self.fold_line(line, cx);
+                return true;
+            }
+        }
+        if let Some(arg) = name.strip_prefix("unfold ") {
+            if let Ok(line) = arg.trim().parse::<usize>() {
+                self.unfold_line(line, cx);
+                return true;
+            }
+        }
+        false
+    }
+
     // ---- mouse and wheel --------------------------------------------------
 
     /// Element-local point of a window-space position.
-    fn local(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
+    pub(crate) fn local(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
         let b = self.last_bounds?;
         Some((
             f32::from(position.x - b.left()),
@@ -2864,7 +3516,7 @@ impl RichEditor {
     }
 
     /// The caret position under a window-space point, and its row-end flag.
-    fn hit(&self, position: Point<Pixels>) -> (usize, bool) {
+    pub(crate) fn hit(&self, position: Point<Pixels>) -> (usize, bool) {
         let Some((x, y)) = self.local(position) else {
             return (self.cursor(), false);
         };
@@ -2904,7 +3556,13 @@ impl RichEditor {
         let (x, y) = self.local(position)?;
         self.last_rows.iter().find_map(|row| {
             let w = row.widget.as_ref()?;
-            if !w.rect.contains(x, y) {
+            let inside = match &w.body {
+                rich_blocks::Body::Image { rect, handle, .. } => {
+                    rect.contains(x, y) || handle.is_some_and(|h| h.contains(x, y))
+                }
+                _ => w.rect.contains(x, y),
+            };
+            if !inside {
                 return None;
             }
             let (r, c) = w.cell_hover(x, y);
@@ -2916,26 +3574,30 @@ impl RichEditor {
         })
     }
 
-    /// Window-space centre of the first chart's full-screen button (scripted tests).
+    /// Opens the first chart or Mermaid diagram on screen full screen, as its
+    /// button does. The button is only built while the pointer is over the
+    /// widget, so scripted tests call the action directly.
     #[cfg(debug_assertions)]
-    pub(crate) fn test_fullscreen_button(&self) -> Option<Point<Pixels>> {
-        let bounds = self.last_bounds?;
-        self.last_rows.iter().find_map(|row| {
-            let b = row
-                .widget
-                .as_ref()?
-                .buttons
-                .iter()
-                .find(|b| matches!(b.action, Action::Fullscreen(_)))?;
-            Some(point(
-                bounds.left() + px(b.rect.x + b.rect.w / 2.0),
-                bounds.top() + px(b.rect.y + b.rect.h / 2.0),
-            ))
-        })
+    pub(crate) fn test_open_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let line = self.last_rows.iter().find_map(|row| {
+            let w = row.widget.as_ref()?;
+            matches!(w.kind, WidgetKind::Chart | WidgetKind::Mermaid).then_some(w.lines.start)
+        });
+        match line {
+            Some(line) => {
+                self.run_action(Action::Fullscreen(line), window, cx);
+                true
+            }
+            None => false,
+        }
     }
 
-    /// Runs a widget control: copies a code fence, or edits a table.
-    fn run_action(&mut self, action: Action, cx: &mut Context<Self>) {
+    /// Runs a widget control: copies a code fence, opens the language picker, or edits a table.
+    fn run_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::CopyCode(line) => {
                 let range = self.blocks[self.block_of[line]].lines.clone();
@@ -2952,6 +3614,9 @@ impl RichEditor {
                 .detach();
                 cx.notify();
             }
+            Action::CodeLang(line) => {
+                self.toggle_lang_picker(line, window, cx);
+            }
             Action::Fullscreen(line) => {
                 let range = self.blocks[self.block_of[line]].lines.clone();
                 let text = rich_blocks::fence_text(&self.content, &self.model.lines, range);
@@ -2967,6 +3632,9 @@ impl RichEditor {
                 let edit = rich_blocks::table_op_edit(&self.content, &table, op);
                 self.run(edit, cx);
             }
+            Action::ToggleFold(line) => {
+                self.toggle_fold_line(line, cx);
+            }
         }
     }
 
@@ -2975,6 +3643,14 @@ impl RichEditor {
         matches!(
             self.model.lines[self.line_of(self.cursor())].kind,
             LineKind::TableHeader | LineKind::TableDelimiter | LineKind::TableRow
+        )
+    }
+
+    /// Whether the caret is inside a fenced code block.
+    fn in_code_block(&self) -> bool {
+        matches!(
+            self.model.lines[self.line_of(self.cursor())].kind,
+            LineKind::FenceOpen { .. } | LineKind::CodeLine | LineKind::FenceClose
         )
     }
 
@@ -3066,20 +3742,30 @@ impl RichEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
-        let modified = event.modifiers.shift || event.modifiers.alt || event.modifiers.secondary();
+        self.overlays.table_menu = None;
+        window.focus(&self.focus, cx);
+        let modified =
+            event.modifiers.shift || event.modifiers.alt || event.modifiers.secondary(cx);
+        if !modified && self.image_mouse_down(event, cx) {
+            return;
+        }
         if event.click_count == 1 && !modified {
             if let Some(line_start) = self.checkbox_at(event.position) {
+                self.close_lang_picker(cx);
                 self.run(rich_ops::toggle_task(&self.content, line_start), cx);
                 return;
             }
             if let Some(action) = self.button_at(event.position) {
-                self.run_action(action, cx);
+                if !matches!(action, Action::CodeLang(_)) {
+                    self.close_lang_picker(cx);
+                }
+                self.run_action(action, window, cx);
                 return;
             }
         }
+        self.close_lang_picker(cx);
         let (offset, at_row_end) = self.hit(event.position);
-        if event.click_count == 1 && event.modifiers.secondary() {
+        if event.click_count == 1 && event.modifiers.secondary(cx) {
             if let Some(url) = self.link_at(offset) {
                 cx.open_url(&url);
                 return;
@@ -3118,7 +3804,59 @@ impl RichEditor {
         }
     }
 
+    pub(crate) fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        let Some((x, y)) = self.local(event.position) else {
+            return;
+        };
+        let Some(hover) = self.last_rows.iter().find_map(|row| {
+            let w = row.widget.as_ref()?;
+            if w.kind != WidgetKind::Table || !w.rect.contains(x, y) {
+                return None;
+            }
+            let (r, c) = w.cell_hover(x, y);
+            (r.is_some() || c.is_some()).then_some(Hover {
+                line: w.lines.start,
+                row: r,
+                col: c,
+            })
+        }) else {
+            return;
+        };
+        let range = self.blocks[self.block_of[hover.line]].lines.clone();
+        let table = rich_blocks::parse_table(&self.content, &self.model.lines[range]);
+        let total_rows = table.rows.len();
+        let total_cols = table.cols();
+        let row = hover.row.filter(|&r| r < total_rows);
+        let col = hover.col.filter(|&c| c < total_cols);
+        if row.is_none() && col.is_none() {
+            return;
+        }
+        let col_align = col.and_then(|c| table.aligns.get(c).copied());
+        self.overlays.slash = None;
+        self.overlays.dropdown = None;
+        self.overlays.link = None;
+        self.overlays.table_menu = Some(overlay::TableContextMenu {
+            line: hover.line,
+            row,
+            col,
+            total_rows,
+            total_cols,
+            col_align,
+            pos: (x, y),
+        });
+        cx.notify();
+    }
+
     pub(crate) fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.image_mouse_up(cx) {
+            return;
+        }
         self.selecting = false;
         cx.notify();
     }
@@ -3129,24 +3867,29 @@ impl RichEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_mouse_move(event, cx) {
+            return;
+        }
         if self.selecting {
             let (offset, at_row_end) = self.hit(event.position);
             self.place(offset, at_row_end, true, false, cx);
         }
         let hover = self.hover_at(event.position);
-        if hover != self.widgets.hover {
+        let hover_row = self.hover_row_at(event.position);
+        if hover != self.widgets.hover || hover_row != self.hover_row {
             self.widgets.hover = hover;
+            self.hover_row = hover_row;
             cx.notify();
         }
     }
 
     pub(crate) fn on_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delta = f32::from(event.delta.pixel_delta(px(BODY_LH)).y);
+        let delta = f32::from(event.delta.pixel_delta(px(self.metrics().body_lh())).y);
         self.scroll_px -= delta;
         self.overlay_on_scroll();
         cx.notify();
@@ -3386,14 +4129,6 @@ struct RichElement {
     editor: Entity<RichEditor>,
 }
 
-impl IntoElement for RichElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for RichElement {
     type RequestLayoutState = ();
     type PrepaintState = Prepaint;
@@ -3436,13 +4171,23 @@ impl Element for RichElement {
             let (mut rows, panels) = editor.layout(window, width, height);
             timing::record("layout", layout_started);
             let theme = Theme::for_name(&editor.theme_name, window.appearance());
-            let quads = editor.quads(&rows, &panels, bounds, &theme);
+            let metrics = editor.metrics();
+            let quads = editor.quads(&rows, &panels, bounds, &theme, metrics);
             for row in rows.iter_mut() {
                 if let Some(w) = &row.widget {
                     row.embed = rich_blocks::embed(w, bounds, &theme, window, ecx);
                 }
             }
-            Prepaint { rows, quads, theme }
+            let hover_row = editor.hover_row;
+            let folded = editor.fold_layout.folded_lines();
+            Prepaint {
+                rows,
+                quads,
+                theme,
+                metrics,
+                hover_row,
+                folded,
+            }
         });
         timing::record("frame", started);
         prepaint
@@ -3480,6 +4225,7 @@ impl Element for RichElement {
         }
 
         let rows_theme = prepaint.theme;
+        let m = prepaint.metrics;
         let mut rows = std::mem::take(&mut prepaint.rows);
         let origin = |x: f32, y: f32| point(bounds.left() + px(x), bounds.top() + px(y));
         for row in rows.iter_mut() {
@@ -3487,14 +4233,24 @@ impl Element for RichElement {
                 rich_blocks::paint_widget(w, bounds, &rows_theme, window, cx);
             }
             for b in &row.buttons {
-                rich_blocks::paint_button(b, bounds, &rows_theme, window, cx);
+                let draw = match b.action {
+                    Action::ToggleFold(line) => {
+                        prepaint.hover_row == Some(line) || prepaint.folded.contains(&line)
+                    }
+                    _ => true,
+                };
+                if draw {
+                    rich_blocks::paint_button(b, bounds, &rows_theme, window, cx);
+                }
             }
             if let Some(kind) = row.icon {
-                let at = origin(row.text_x, row.text_top + (LABEL_LH - LABEL_ICON) / 2.0);
+                let icon_size = m.label_icon();
+                let at = origin(row.text_x, row.text_top + (m.label_lh() - icon_size) / 2.0);
                 let colour: Hsla = callout_colour(kind, &rows_theme).into();
                 let _ = window.paint_svg(
-                    Bounds::new(at, size(px(LABEL_ICON), px(LABEL_ICON))),
+                    Bounds::new(at, size(px(icon_size), px(icon_size))),
                     gpui::SharedString::from(format!("icons/{}.svg", label_icon(kind))),
+                    None,
                     gpui::TransformationMatrix::default(),
                     colour,
                     cx,
@@ -3502,7 +4258,7 @@ impl Element for RichElement {
             }
             let text_x = row.text_x
                 + if row.icon.is_some() {
-                    LABEL_ICON_GAP
+                    m.label_icon_gap()
                 } else {
                     0.0
                 };
@@ -3538,17 +4294,26 @@ impl Render for RichEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.overlay_sync(window, cx);
         let theme = Theme::for_name(&self.theme_name, window.appearance()).with_glass(self.glass);
+        let m = self.metrics();
         let root = div()
+            .id("rich-editor")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
-            .cursor(CursorStyle::IBeam)
+            .cursor(
+                if self.widgets.image_resize.is_some() || self.hover_resize_handle {
+                    CursorStyle::ResizeUpRightDownLeft
+                } else {
+                    CursorStyle::IBeam
+                },
+            )
+            .on_drop(cx.listener(Self::on_drop_external))
             .flex()
             .flex_col()
             .size_full()
             .overflow_hidden()
             .when(!theme.glass, |el| el.bg(theme.bg))
-            .text_size(px(BODY_SIZE))
-            .line_height(px(BODY_LH))
+            .text_size(px(m.body()))
+            .line_height(px(m.body_lh()))
             .text_color(theme.fg)
             .on_action(cx.listener(Self::act_backspace))
             .on_action(cx.listener(Self::act_delete))
@@ -3578,6 +4343,7 @@ impl Render for RichEditor {
             .on_action(cx.listener(Self::act_select_doc_end))
             .on_action(cx.listener(Self::act_select_all))
             .on_action(cx.listener(Self::act_paste))
+            .on_action(cx.listener(Self::act_paste_plain))
             .on_action(cx.listener(Self::act_copy))
             .on_action(cx.listener(Self::act_cut))
             .on_action(cx.listener(Self::act_undo))
@@ -3598,15 +4364,50 @@ impl Render for RichEditor {
             .on_action(cx.listener(Self::act_ordered))
             .on_action(cx.listener(Self::act_tasks))
             .on_action(cx.listener(Self::act_quote))
+            .on_action(cx.listener(Self::act_table_move_row_up))
+            .on_action(cx.listener(Self::act_table_move_row_down))
+            .on_action(cx.listener(Self::act_table_move_col_left))
+            .on_action(cx.listener(Self::act_table_move_col_right))
+            .on_action(cx.listener(Self::act_fold))
+            .on_action(cx.listener(Self::act_unfold))
+            .on_action(cx.listener(Self::act_fold_all))
+            .on_action(cx.listener(Self::act_unfold_all))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            // The pointer left the editor: hide hover-only controls (the
+            // full-screen button, table and image handles).
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered && (this.widgets.hover.is_some() || this.hover_row.is_some()) {
+                    this.widgets.hover = None;
+                    this.hover_row = None;
+                    cx.notify();
+                }
+            }))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(RichElement {
                 editor: cx.entity(),
             });
         self.overlay_wrap(root, window, cx)
     }
+}
+
+fn resolve_paste_text(model: &Model, cursor: usize, plain: &str, html: Option<&str>) -> String {
+    let line_kind = &model.lines[model.line_index_at(cursor)].kind;
+    let in_table = matches!(
+        line_kind,
+        LineKind::TableHeader | LineKind::TableDelimiter | LineKind::TableRow
+    );
+    let in_fenced_code = matches!(
+        line_kind,
+        LineKind::FenceOpen { .. } | LineKind::CodeLine | LineKind::FenceClose
+    );
+    if in_table || in_fenced_code {
+        return plain.to_string();
+    }
+    html.and_then(|h| crate::html_paste::convert_if_rich(h, plain))
+        .unwrap_or_else(|| plain.to_string())
 }
 
 // ---------------------------------------------------------------- tests
@@ -3765,5 +4566,80 @@ mod tests {
         s.down(30.0, heights.len(), |l| heights[l]);
         assert_eq!(s.line, 1);
         assert!((s.offset - 4.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn metrics_clamp_step_and_headings_monotonic() {
+        assert_eq!(clamp_zoom(0.2), ZOOM_MIN);
+        assert_eq!(clamp_zoom(5.0), ZOOM_MAX);
+        assert_eq!(clamp_zoom(f32::NAN), ZOOM_DEFAULT);
+        assert_eq!(clamp_zoom(f32::INFINITY), ZOOM_DEFAULT);
+
+        // Stepping stays on clean tenths and stops at bounds.
+        assert!((step_zoom(1.0, ZOOM_STEP) - 1.1).abs() < 1e-6);
+        assert!((step_zoom(1.0, -ZOOM_STEP) - 0.9).abs() < 1e-6);
+        assert_eq!(step_zoom(ZOOM_MAX, ZOOM_STEP), ZOOM_MAX);
+        assert_eq!(step_zoom(ZOOM_MIN, -ZOOM_STEP), ZOOM_MIN);
+
+        let mut z = ZOOM_DEFAULT;
+        for _ in 0..5 {
+            z = step_zoom(z, ZOOM_STEP);
+        }
+        assert!((z - 1.5).abs() < 1e-6);
+
+        let m = Metrics::new(1.5);
+        assert!((m.body() - BODY_SIZE * 1.5).abs() < 1e-5);
+        assert!((m.body_lh() - BODY_LH * 1.5).abs() < 1e-5);
+        assert!((m.mono() - MONO_SIZE * 1.5).abs() < 1e-5);
+        assert!((m.column_max() - COLUMN_MAX * 1.5).abs() < 1e-5);
+
+        for scale in [0.7, 1.0, 1.5, 2.0] {
+            let scaled = Metrics::new(scale);
+            for level in 1..6 {
+                assert!(
+                    scaled.heading(level) > scaled.heading(level + 1),
+                    "H{level} should be larger than H{} at scale {scale}",
+                    level + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layout_key_differs_across_zoom_scales() {
+        let k1 = layout_key(760.0, "SF Pro", 1.0);
+        let k2 = layout_key(760.0, "SF Pro", 1.5);
+        let k3 = layout_key(760.0, "SF Pro", 0.9);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k2, k3);
+        assert_eq!(k1, layout_key(760.0, "SF Pro", 1.0));
+    }
+
+    #[test]
+    fn html_paste_bypasses_tables_and_fenced_code_blocks() {
+        let html = "<p>Hello <strong>world</strong></p>";
+        let plain = "Hello world";
+
+        let doc = "Intro\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n```rust\nlet x = 1;\n```\n";
+        let model = parse(doc);
+
+        let intro_pos = doc.find("Intro").unwrap();
+        assert_eq!(
+            resolve_paste_text(&model, intro_pos, plain, Some(html)),
+            "Hello **world**"
+        );
+
+        let cell_pos = doc.find("| 1").unwrap() + 2;
+        assert_eq!(
+            resolve_paste_text(&model, cell_pos, plain, Some(html)),
+            plain
+        );
+
+        let code_pos = doc.find("let x").unwrap();
+        assert_eq!(
+            resolve_paste_text(&model, code_pos, plain, Some(html)),
+            plain
+        );
     }
 }

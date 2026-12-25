@@ -35,7 +35,7 @@ trap cleanup EXIT
 
 RUN=("$BIN")
 if [ -n "$ARCH" ]; then
-  if ! lipo -archs "$BIN" | tr ' ' '\n' | grep -qx "$ARCH"; then
+  if ! grep -qx "$ARCH" < <(lipo -archs "$BIN" | tr ' ' '\n'); then
     echo "smoke: binary has no $ARCH slice ($(lipo -archs "$BIN"))" >&2
     exit 1
   fi

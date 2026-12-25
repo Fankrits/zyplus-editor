@@ -2211,10 +2211,21 @@ pub fn table_next_cell(text: &str, sel: Range<usize>, shift: bool) -> Option<Edi
 /// Inserts an empty body row below the caret's row (or as the first body row
 /// when the caret is in the header).
 pub fn table_add_row(text: &str, sel: Range<usize>) -> Option<Edit> {
+    table_insert_row(text, sel, false)
+}
+
+/// Inserts an empty body row above or below the caret's row.
+/// Inserting above the header row returns `None`; inserting below the header
+/// adds the first body row.
+pub fn table_insert_row(text: &str, sel: Range<usize>, above: bool) -> Option<Edit> {
     let (s, _) = norm(text, sel);
     let ctx = table_ctx(text, s)?;
+    let at = if above {
+        ctx.row?
+    } else {
+        ctx.row.map_or(0, |i| i + 1)
+    };
     let mut t = ctx.table.clone();
-    let at = ctx.row.map_or(0, |i| i + 1);
     let n = t.align.len();
     t.body.insert(at, vec![String::new(); n]);
     Some(rebuild(ctx.start, ctx.end, &t, Some(at), ctx.col, 0, 0))
@@ -2222,16 +2233,85 @@ pub fn table_add_row(text: &str, sel: Range<usize>) -> Option<Edit> {
 
 /// Inserts an empty column after the caret's column.
 pub fn table_add_col(text: &str, sel: Range<usize>) -> Option<Edit> {
+    table_insert_col(text, sel, false)
+}
+
+/// Inserts an empty column to the left or right of the caret's column.
+pub fn table_insert_col(text: &str, sel: Range<usize>, left: bool) -> Option<Edit> {
     let (s, _) = norm(text, sel);
     let ctx = table_ctx(text, s)?;
     let mut t = ctx.table.clone();
-    let at = ctx.col + 1;
+    let at = if left { ctx.col } else { ctx.col + 1 };
     t.header.insert(at, String::new());
     t.align.insert(at, Align::Default);
     for row in t.body.iter_mut() {
         row.insert(at, String::new());
     }
     Some(rebuild(ctx.start, ctx.end, &t, ctx.row, at, 0, 0))
+}
+
+/// Sets the alignment of the caret's column and reformats the table.
+pub fn table_set_align(text: &str, sel: Range<usize>, align: Align) -> Option<Edit> {
+    let (s, _) = norm(text, sel);
+    let ctx = table_ctx(text, s)?;
+    let mut t = ctx.table.clone();
+    t.align[ctx.col] = align;
+    Some(rebuild(
+        ctx.start, ctx.end, &t, ctx.row, ctx.col, ctx.off, ctx.off,
+    ))
+}
+
+/// Moves the caret's body row by `delta` (`-1` up, `+1` down). The header
+/// cannot move, and moving past the first or last body row returns `None`.
+pub fn table_move_row(text: &str, sel: Range<usize>, delta: isize) -> Option<Edit> {
+    if delta == 0 {
+        return None;
+    }
+    let (s, _) = norm(text, sel);
+    let ctx = table_ctx(text, s)?;
+    let i = ctx.row?;
+    let dest = i.checked_add_signed(delta)?;
+    if dest >= ctx.table.body.len() {
+        return None;
+    }
+    let mut t = ctx.table.clone();
+    let row = t.body.remove(i);
+    t.body.insert(dest, row);
+    Some(rebuild(
+        ctx.start,
+        ctx.end,
+        &t,
+        Some(dest),
+        ctx.col,
+        ctx.off,
+        ctx.off,
+    ))
+}
+
+/// Moves the caret's column by `delta` (`-1` left, `+1` right). Moving past
+/// the first or last column returns `None`.
+pub fn table_move_col(text: &str, sel: Range<usize>, delta: isize) -> Option<Edit> {
+    if delta == 0 {
+        return None;
+    }
+    let (s, _) = norm(text, sel);
+    let ctx = table_ctx(text, s)?;
+    let dest = ctx.col.checked_add_signed(delta)?;
+    if dest >= ctx.table.align.len() {
+        return None;
+    }
+    let mut t = ctx.table.clone();
+    let h = t.header.remove(ctx.col);
+    t.header.insert(dest, h);
+    let a = t.align.remove(ctx.col);
+    t.align.insert(dest, a);
+    for row in t.body.iter_mut() {
+        let cell = row.remove(ctx.col);
+        row.insert(dest, cell);
+    }
+    Some(rebuild(
+        ctx.start, ctx.end, &t, ctx.row, dest, ctx.off, ctx.off,
+    ))
 }
 
 /// Deletes the caret's body row. The header cannot be deleted.
@@ -3268,6 +3348,132 @@ mod tests {
     fn table_ctx_on_code_block_is_none() {
         let t = "```\n| a |\n|-|\n```";
         assert!(table_add_row(t, 8..8).is_none());
+    }
+
+    #[test]
+    fn table_set_align_updates_delimiter_and_keeps_caret() {
+        let t = sample();
+        let caret = t.find("pple").unwrap(); // inside "apple" at offset 1
+        let e = table_set_align(t, caret..caret, Align::Center).unwrap();
+        let out = e.apply(t);
+        assert!(out.contains("| :---: |"), "first col centered: {out}");
+        assert!(out.lines().nth(1).unwrap().starts_with("| :"));
+        assert_eq!(&out[e.selection.start..e.selection.start + 4], "pple");
+
+        let caret2 = out.find("Qty").unwrap();
+        let e2 = table_set_align(&out, caret2..caret2, Align::Right).unwrap();
+        let out2 = e2.apply(&out);
+        assert!(out2.lines().nth(1).unwrap().ends_with(": |"), "{out2}");
+
+        let caret3 = out2.find("Name").unwrap();
+        let e3 = table_set_align(&out2, caret3..caret3, Align::Default).unwrap();
+        let out3 = e3.apply(&out2);
+        assert!(
+            out3.lines().nth(1).unwrap().starts_with("| ---"),
+            "reset to none: {out3}"
+        );
+    }
+
+    #[test]
+    fn table_insert_row_above_and_below() {
+        let t = sample();
+        let header = t.find("Name").unwrap();
+        assert!(
+            table_insert_row(t, header..header, true).is_none(),
+            "cannot insert above header"
+        );
+        let first_body = t.find("apple").unwrap();
+        let e = table_insert_row(t, first_body..first_body, true).unwrap();
+        let out = e.apply(t);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[2].replace('|', "").trim().is_empty(), "{out}");
+        assert!(lines[3].contains("apple"), "{out}");
+
+        // Caret sits in the newly inserted row (line 2), col 0.
+        let (ls, le) = line_bounds(&out, e.selection.start);
+        assert_eq!(&out[ls..le], lines[2]);
+    }
+
+    #[test]
+    fn table_insert_col_left_and_right() {
+        let t = "| a | b |\n| :- | -: |\n| 1 | 2 |";
+        let caret = t.find('b').unwrap();
+        let e = table_insert_col(t, caret..caret, true).unwrap();
+        let out = e.apply(t);
+        assert_eq!(
+            out,
+            "| a   |     |   b |\n| :-- | --- | --: |\n| 1   |     |   2 |"
+        );
+        // Caret lands in the newly inserted middle column of header row.
+        assert_eq!(table_ctx(&out, e.selection.start).unwrap().col, 1);
+
+        let caret0 = t.find('a').unwrap();
+        let e0 = table_insert_col(t, caret0..caret0, true).unwrap();
+        let out0 = e0.apply(t);
+        assert!(out0.starts_with("|     | a"), "{out0}");
+        assert_eq!(table_ctx(&out0, e0.selection.start).unwrap().col, 0);
+    }
+
+    #[test]
+    fn table_move_row_moves_body_rows_and_tracks_caret() {
+        let t = sample();
+        let header = t.find("Name").unwrap();
+        assert!(table_move_row(t, header..header, 1).is_none());
+        assert!(table_move_row(t, header..header, -1).is_none());
+
+        let apple = t.find("apple").unwrap();
+        assert!(
+            table_move_row(t, apple..apple, -1).is_none(),
+            "first body row cannot move up"
+        );
+        let fig = t.find("fig").unwrap();
+        assert!(
+            table_move_row(t, fig..fig, 1).is_none(),
+            "last body row cannot move down"
+        );
+
+        let caret = t.find("pple").unwrap(); // row 0, col 0, off 1
+        let e = table_move_row(t, caret..caret, 1).unwrap();
+        let out = e.apply(t);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[2].contains("fig"), "{out}");
+        assert!(lines[3].contains("apple"), "{out}");
+        assert_eq!(&out[e.selection.start..e.selection.start + 4], "pple");
+
+        let e_up = table_move_row(&out, e.selection.clone(), -1).unwrap();
+        let back = e_up.apply(&out);
+        assert_eq!(
+            &back[e_up.selection.start..e_up.selection.start + 4],
+            "pple"
+        );
+        assert!(back.lines().nth(2).unwrap().contains("apple"));
+    }
+
+    #[test]
+    fn table_move_col_moves_columns_with_align_and_tracks_caret() {
+        let t = "| Name | Qty |\n| :--- | --: |\n| apple | 3 |";
+        let left_edge = t.find("Name").unwrap();
+        assert!(table_move_col(t, left_edge..left_edge, -1).is_none());
+        let right_edge = t.find("Qty").unwrap();
+        assert!(table_move_col(t, right_edge..right_edge, 1).is_none());
+
+        let caret = t.find("pple").unwrap(); // body row 0, col 0, off 1
+        let e = table_move_col(t, caret..caret, 1).unwrap();
+        let out = e.apply(t);
+        assert_eq!(out, "| Qty | Name  |\n| --: | :---- |\n|   3 | apple |");
+        assert_eq!(&out[e.selection.start..e.selection.start + 4], "pple");
+
+        let e_back = table_move_col(&out, e.selection.clone(), -1).unwrap();
+        let back = e_back.apply(&out);
+        assert_eq!(
+            &back[e_back.selection.start..e_back.selection.start + 4],
+            "pple"
+        );
+        assert!(back.starts_with("| Name"));
+
+        let single = "| a |\n| - |\n| 1 |";
+        assert!(table_move_col(single, 2..2, 1).is_none());
     }
 
     // ------------------------------------------------------------ line prefix

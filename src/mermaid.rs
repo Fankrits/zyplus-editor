@@ -229,6 +229,7 @@ fn svg_theme(dark: bool, bg: Option<&str>) -> SvgTheme {
         font_size: 14.0,
         // Fixed width/height, not `width="100%"`: gpui's rasteriser needs a
         // concrete size to lay the image out.
+        today_line_color: None,
         responsive: false,
     }
 }

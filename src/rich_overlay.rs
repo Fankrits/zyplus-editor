@@ -18,11 +18,16 @@
 
 use super::*;
 
-use gpui::{AnyElement, ClickEvent, Div, PathPromptOptions, SharedString, Stateful, Subscription};
+use gpui::{
+    AnyElement, ClickEvent, Div, KeyDownEvent, PathPromptOptions, SharedString, Stateful,
+    Subscription,
+};
 use std::path::Path;
 
 use crate::editor::Editor;
+use crate::rich_blocks::TableOp;
 use crate::rich_model::Inline;
+use crate::rich_ops::Align;
 
 // ---------------------------------------------------------------- metrics
 
@@ -36,14 +41,57 @@ const SLASH_W: f32 = 268.0;
 const SLASH_ROW: f32 = 30.0;
 /// Rows the slash menu shows at once; the list scrolls to keep the selection.
 const SLASH_VISIBLE: usize = 10;
+const LANG_W: f32 = 248.0;
+const LANG_ROW: f32 = 28.0;
+const LANG_VISIBLE: usize = 8;
 const LINK_W: f32 = 340.0;
 const LINK_H: f32 = 156.0;
 const TIP_W: f32 = 380.0;
 const TIP_H: f32 = 66.0;
 const POPUP_GAP: f32 = 6.0;
 const POPUP_MARGIN: f32 = 6.0;
+const TABLE_MENU_W: f32 = 216.0;
+const TABLE_MENU_ROW: f32 = 25.0;
+const TABLE_MENU_SEP: f32 = 9.0;
 /// Longest query the slash menu keeps open for.
 const SLASH_QUERY_MAX: usize = 40;
+
+// ---------------------------------------------------------------- searchable list ranking
+
+/// Ranks `(label, keys)` items matching `query`, best first. An empty query
+/// keeps list order. Every whitespace-separated term must match; each term
+/// scores by match quality (label prefix, label word, keyword word, substring),
+/// and an item's score is its worst term.
+pub fn rank_items<'a, I>(items: I, query: &str) -> Vec<usize>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if terms.is_empty() {
+        return items.into_iter().enumerate().map(|(i, _)| i).collect();
+    }
+    let mut scored: Vec<(u8, usize)> = Vec::new();
+    for (i, (raw_label, raw_keys)) in items.into_iter().enumerate() {
+        let label = raw_label.to_lowercase();
+        let keys = raw_keys.to_lowercase();
+        let mut worst = 0u8;
+        let mut all = true;
+        for term in &terms {
+            match term_score(&label, &keys, term) {
+                Some(score) => worst = worst.max(score),
+                None => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if all {
+            scored.push((worst, i));
+        }
+    }
+    scored.sort();
+    scored.into_iter().map(|(_, i)| i).collect()
+}
 
 // ---------------------------------------------------------------- slash menu
 
@@ -201,31 +249,10 @@ pub const SLASH_ITEMS: [SlashItem; 20] = [
 /// match; a term scores by how well it matches (label prefix, label word,
 /// keyword word, substring), and the item's score is its worst term.
 pub fn rank_slash(query: &str) -> Vec<usize> {
-    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    if terms.is_empty() {
-        return (0..SLASH_ITEMS.len()).collect();
-    }
-    let mut scored: Vec<(u8, usize)> = Vec::new();
-    for (i, item) in SLASH_ITEMS.iter().enumerate() {
-        let label = item.label.to_lowercase();
-        let keys = item.keys.to_lowercase();
-        let mut worst = 0u8;
-        let mut all = true;
-        for term in &terms {
-            match term_score(&label, &keys, term) {
-                Some(score) => worst = worst.max(score),
-                None => {
-                    all = false;
-                    break;
-                }
-            }
-        }
-        if all {
-            scored.push((worst, i));
-        }
-    }
-    scored.sort();
-    scored.into_iter().map(|(_, i)| i).collect()
+    rank_items(
+        SLASH_ITEMS.iter().map(|item| (item.label, item.keys)),
+        query,
+    )
 }
 
 fn term_score(label: &str, keys: &str, term: &str) -> Option<u8> {
@@ -700,28 +727,295 @@ pub fn place_popup(
     (x, y)
 }
 
+/// Places a dropdown left-aligned to `anchor.x`, below `anchor` when there is
+/// room, flipping above when needed, and clamped inside `view`.
+pub fn place_left_popup(anchor: Rect, size: (f32, f32), view: (f32, f32)) -> (f32, f32) {
+    let (w, h) = size;
+    let (vw, vh) = view;
+    let x = anchor
+        .x
+        .clamp(POPUP_MARGIN, (vw - w - POPUP_MARGIN).max(POPUP_MARGIN));
+    let below = anchor.y + anchor.h + POPUP_GAP;
+    let above = anchor.y - POPUP_GAP - h;
+    let y = if below + h <= vh - POPUP_MARGIN {
+        below
+    } else if above >= POPUP_MARGIN {
+        above
+    } else {
+        (vh - POPUP_MARGIN - h).max(POPUP_MARGIN)
+    };
+    (x, y)
+}
+
 // ---------------------------------------------------------------- state
 
-/// An open slash menu: the `/` offset, the highlighted row, and how far the
-/// list is scrolled (`top`, in pixels, so a trackpad can scroll smoothly).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct SlashMenu {
-    pub start: usize,
+/// Selection and scroll state for a keyboard-navigable list popup (`Up`, `Down`,
+/// `Enter`/`Tab`, `Escape`, and wheel scrolling).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ListPopupState {
     pub selected: usize,
     pub top: i32,
 }
 
-impl SlashMenu {
-    /// Largest scroll offset for a list of `n` rows.
-    fn max_top(n: usize) -> i32 {
-        (n.saturating_sub(SLASH_VISIBLE) as f32 * SLASH_ROW) as i32
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListPopupEvent {
+    Moved,
+    Picked(usize),
+    Closed,
+}
+
+impl ListPopupState {
+    /// Largest scroll offset in pixels for `n` rows in a viewport of `visible` rows.
+    pub fn max_top(n: usize, visible: usize, row_h: f32) -> i32 {
+        (n.saturating_sub(visible) as f32 * row_h) as i32
     }
 
-    /// `top` clamped to the list, then moved just far enough to show the selected row.
-    fn reveal(mut self, n: usize) -> Self {
-        let row = SLASH_ROW as i32;
+    /// `top` clamped to the list, then moved just far enough to show `selected`.
+    pub fn reveal(mut self, n: usize, visible: usize, row_h: f32) -> Self {
+        let row = row_h as i32;
         let sel_top = self.selected as i32 * row;
-        let view = SLASH_VISIBLE as i32 * row;
+        let view = visible as i32 * row;
+        if sel_top < self.top {
+            self.top = sel_top;
+        } else if sel_top + row > self.top + view {
+            self.top = sel_top + row - view;
+        }
+        self.top = self.top.clamp(0, Self::max_top(n, visible, row_h));
+        self
+    }
+
+    /// Clamps `selected` into `0..n` and keeps it in view.
+    pub fn clamp_for(mut self, n: usize, visible: usize, row_h: f32) -> Self {
+        self.selected = self.selected.min(n.saturating_sub(1));
+        self.reveal(n, visible, row_h)
+    }
+
+    /// Scrolls by a wheel delta in pixels, clamped to valid scroll bounds.
+    pub fn scroll_by(mut self, delta_y: f32, n: usize, visible: usize, row_h: f32) -> Self {
+        self.top = (self.top - delta_y as i32).clamp(0, Self::max_top(n, visible, row_h));
+        self
+    }
+
+    /// Applies one navigation/confirmation key to the list popup state.
+    pub fn handle_key(
+        &mut self,
+        key: OverlayKey,
+        n: usize,
+        visible: usize,
+        row_h: f32,
+    ) -> Option<ListPopupEvent> {
+        match key {
+            OverlayKey::Up | OverlayKey::Down if n > 0 => {
+                self.selected = if key == OverlayKey::Up {
+                    (self.selected + n - 1) % n
+                } else {
+                    (self.selected + 1) % n
+                };
+                *self = self.reveal(n, visible, row_h);
+                Some(ListPopupEvent::Moved)
+            }
+            OverlayKey::Enter | OverlayKey::Tab if n > 0 => {
+                Some(ListPopupEvent::Picked(self.selected.min(n - 1)))
+            }
+            OverlayKey::Escape => Some(ListPopupEvent::Closed),
+            _ => None,
+        }
+    }
+}
+
+/// One row descriptor for [`RichEditor::list_popup_el`].
+struct ListPopupRow {
+    id: String,
+    label: &'static str,
+    icon: Option<&'static str>,
+    item_index: usize,
+}
+
+/// An open slash menu: the `/` offset and its list popup state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SlashMenu {
+    pub start: usize,
+    pub list: ListPopupState,
+}
+
+impl SlashMenu {
+    fn max_top(n: usize) -> i32 {
+        ListPopupState::max_top(n, SLASH_VISIBLE, SLASH_ROW)
+    }
+
+    fn reveal(mut self, n: usize) -> Self {
+        self.list = self.list.reveal(n, SLASH_VISIBLE, SLASH_ROW);
+        self
+    }
+}
+
+/// An open right-click context menu on a table cell or row/column hover strip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TableContextMenu {
+    pub line: usize,
+    pub row: Option<usize>,
+    pub col: Option<usize>,
+    pub total_rows: usize,
+    pub total_cols: usize,
+    pub col_align: Option<Align>,
+    pub pos: (f32, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableMenuEntry {
+    label: &'static str,
+    icon: Option<&'static str>,
+    op: Option<TableOp>,
+    disabled: bool,
+    active: bool,
+    danger: bool,
+}
+
+fn table_menu_entries(menu: &TableContextMenu) -> Vec<TableMenuEntry> {
+    let r_opt = menu.row;
+    let c_opt = menu.col;
+    let entry = |label, icon, op: Option<TableOp>, disabled| TableMenuEntry {
+        label,
+        icon,
+        op,
+        disabled,
+        active: false,
+        danger: false,
+    };
+    let sep = || TableMenuEntry {
+        label: "",
+        icon: None,
+        op: None,
+        disabled: true,
+        active: false,
+        danger: false,
+    };
+    vec![
+        entry(
+            "Insert row above",
+            Some("row-insert"),
+            r_opt.map(|r| TableOp::InsertRow { r, below: false }),
+            !r_opt.is_some_and(|r| r >= 1),
+        ),
+        entry(
+            "Insert row below",
+            Some("row-insert"),
+            r_opt.map(|r| TableOp::InsertRow { r, below: true }),
+            r_opt.is_none(),
+        ),
+        entry(
+            "Move row up",
+            Some("arrow-up01"),
+            r_opt.map(|r| TableOp::MoveRow(r, -1)),
+            !r_opt.is_some_and(|r| r >= 2),
+        ),
+        entry(
+            "Move row down",
+            Some("arrow-down01"),
+            r_opt.map(|r| TableOp::MoveRow(r, 1)),
+            !r_opt.is_some_and(|r| r >= 1 && r + 1 < menu.total_rows),
+        ),
+        TableMenuEntry {
+            danger: true,
+            ..entry(
+                "Delete row",
+                Some("row-delete"),
+                r_opt.map(TableOp::DelRow),
+                !r_opt.is_some_and(|r| r >= 1),
+            )
+        },
+        sep(),
+        entry(
+            "Insert column left",
+            Some("column-insert"),
+            c_opt.map(|c| TableOp::InsertCol { c, right: false }),
+            c_opt.is_none(),
+        ),
+        entry(
+            "Insert column right",
+            Some("column-insert"),
+            c_opt.map(|c| TableOp::InsertCol { c, right: true }),
+            c_opt.is_none(),
+        ),
+        entry(
+            "Move column left",
+            None,
+            c_opt.map(|c| TableOp::MoveCol(c, -1)),
+            !c_opt.is_some_and(|c| c >= 1),
+        ),
+        entry(
+            "Move column right",
+            None,
+            c_opt.map(|c| TableOp::MoveCol(c, 1)),
+            !c_opt.is_some_and(|c| c + 1 < menu.total_cols),
+        ),
+        TableMenuEntry {
+            danger: true,
+            ..entry(
+                "Delete column",
+                Some("column-delete"),
+                c_opt.map(TableOp::DelCol),
+                c_opt.is_none() || menu.total_cols <= 1,
+            )
+        },
+        sep(),
+        TableMenuEntry {
+            active: c_opt.is_some() && menu.col_align == Some(Align::Left),
+            ..entry(
+                "Align column: Left",
+                None,
+                c_opt.map(|c| TableOp::Align(c, Align::Left)),
+                c_opt.is_none(),
+            )
+        },
+        TableMenuEntry {
+            active: c_opt.is_some() && menu.col_align == Some(Align::Center),
+            ..entry(
+                "Align column: Center",
+                None,
+                c_opt.map(|c| TableOp::Align(c, Align::Center)),
+                c_opt.is_none(),
+            )
+        },
+        TableMenuEntry {
+            active: c_opt.is_some() && menu.col_align == Some(Align::Right),
+            ..entry(
+                "Align column: Right",
+                None,
+                c_opt.map(|c| TableOp::Align(c, Align::Right)),
+                c_opt.is_none(),
+            )
+        },
+        TableMenuEntry {
+            active: c_opt.is_some() && menu.col_align == Some(Align::Default),
+            ..entry(
+                "Align column: None",
+                None,
+                c_opt.map(|c| TableOp::Align(c, Align::Default)),
+                c_opt.is_none(),
+            )
+        },
+    ]
+}
+
+/// An open code-block language picker: the opening fence line, highlighted row,
+/// and pixel scroll offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LangPicker {
+    pub line: usize,
+    pub selected: usize,
+    pub top: i32,
+}
+
+impl LangPicker {
+    fn max_top(n: usize) -> i32 {
+        (n.saturating_sub(LANG_VISIBLE) as f32 * LANG_ROW) as i32
+    }
+
+    fn reveal(mut self, n: usize) -> Self {
+        let row = LANG_ROW as i32;
+        let sel_top = self.selected as i32 * row;
+        let view = LANG_VISIBLE as i32 * row;
         if sel_top < self.top {
             self.top = sel_top;
         } else if sel_top + row > self.top + view {
@@ -750,10 +1044,14 @@ pub struct Overlays {
     pub(super) dismissed: Option<Range<usize>>,
     /// The selection the heading dropdown was opened on.
     pub(super) dropdown: Option<Range<usize>>,
+    pub(super) lang_picker: Option<LangPicker>,
+    pub(super) lang_input: Entity<Editor>,
+    pub(super) lang_query: String,
     pub(super) link: Option<LinkPopover>,
     pub(super) link_input: Entity<Editor>,
     /// The URL field's text, mirrored through its `on_change`.
     pub(super) link_url: String,
+    pub(super) table_menu: Option<TableContextMenu>,
     /// Give keyboard focus back to the editor on the next render.
     pub(super) refocus: bool,
     pub(super) blur_sub: Option<Subscription>,
@@ -762,6 +1060,35 @@ pub struct Overlays {
 impl Overlays {
     pub(super) fn new(cx: &mut Context<RichEditor>) -> Self {
         let weak = cx.entity().downgrade();
+        let lang_input = cx.new(|cx| {
+            Editor::new(true, cx)
+                .with_placeholder("Search language…")
+                .with_padding(0.0, 4.0)
+        });
+        lang_input.update(cx, |e, _| {
+            let w = weak.clone();
+            e.on_submit = Some(Box::new(move |cx: &mut App| {
+                let _ = w.update(cx, |this, cx| this.lang_picker_apply_selected(cx));
+            }));
+            let w = weak.clone();
+            e.on_cancel = Some(Box::new(move |cx: &mut App| {
+                let _ = w.update(cx, |this, cx| this.lang_picker_cancel(cx));
+            }));
+            let w = weak.clone();
+            e.on_change = Some(Box::new(move |text: &str, cx: &mut App| {
+                let _ = w.update(cx, |this, cx| {
+                    this.overlays.lang_query = text.to_string();
+                    if let Some(picker) = this.overlays.lang_picker {
+                        this.overlays.lang_picker = Some(LangPicker {
+                            selected: 0,
+                            top: 0,
+                            ..picker
+                        });
+                    }
+                    cx.notify();
+                });
+            }));
+        });
         let link_input = cx.new(|cx| {
             Editor::new(true, cx)
                 .with_placeholder("https://example.com")
@@ -788,9 +1115,13 @@ impl Overlays {
             slash_pending: None,
             dismissed: None,
             dropdown: None,
+            lang_picker: None,
+            lang_input,
+            lang_query: String::new(),
             link: None,
             link_input,
             link_url: String::new(),
+            table_menu: None,
             refocus: false,
             blur_sub: None,
         }
@@ -829,6 +1160,15 @@ pub enum OverlayCmd {
     Open,
     Edit,
     Unlink,
+    TableInsertRowAbove,
+    TableInsertRowBelow,
+    TableInsertColLeft,
+    TableInsertColRight,
+    TableAlign(Align),
+    TableMoveRow(isize),
+    TableMoveCol(isize),
+    TableDeleteRow,
+    TableDeleteCol,
 }
 
 impl OverlayCmd {
@@ -854,6 +1194,20 @@ impl OverlayCmd {
             "open-link" => Self::Open,
             "edit-link" => Self::Edit,
             "unlink" => Self::Unlink,
+            "table-insert-row-above" => Self::TableInsertRowAbove,
+            "table-insert-row-below" => Self::TableInsertRowBelow,
+            "table-insert-col-left" => Self::TableInsertColLeft,
+            "table-insert-col-right" => Self::TableInsertColRight,
+            "table-align-left" => Self::TableAlign(Align::Left),
+            "table-align-center" => Self::TableAlign(Align::Center),
+            "table-align-right" => Self::TableAlign(Align::Right),
+            "table-align-none" => Self::TableAlign(Align::Default),
+            "table-move-row-up" => Self::TableMoveRow(-1),
+            "table-move-row-down" => Self::TableMoveRow(1),
+            "table-move-col-left" => Self::TableMoveCol(-1),
+            "table-move-col-right" => Self::TableMoveCol(1),
+            "table-delete-row" => Self::TableDeleteRow,
+            "table-delete-col" => Self::TableDeleteCol,
             other => {
                 let n = other.strip_prefix("slash-")?.parse::<usize>().ok()?;
                 if n >= SLASH_ITEMS.len() {
@@ -907,6 +1261,8 @@ impl RichEditor {
         if !self.selection.is_empty()
             || self.overlays.link.is_some()
             || self.overlays.slash.is_some()
+            || self.overlays.table_menu.is_some()
+            || self.overlays.lang_picker.is_some()
             || self.overlays.dismissed.as_ref() == Some(&self.selection)
         {
             return None;
@@ -920,6 +1276,8 @@ impl RichEditor {
             && self.marked.is_none()
             && self.overlays.link.is_none()
             && self.overlays.slash.is_none()
+            && self.overlays.table_menu.is_none()
+            && self.overlays.lang_picker.is_none()
             && self.overlays.dismissed.as_ref() != Some(&self.selection)
             && !selection_in_code(&self.model, self.selection.clone())
     }
@@ -940,6 +1298,13 @@ impl RichEditor {
     fn overlays_close(&mut self, refocus: bool) {
         self.overlays.slash = None;
         self.overlays.dropdown = None;
+        self.overlays.table_menu = None;
+        if self.overlays.lang_picker.take().is_some() {
+            self.overlays.lang_query.clear();
+            if refocus {
+                self.overlays.refocus = true;
+            }
+        }
         if self.overlays.link.take().is_some() && refocus {
             self.overlays.refocus = true;
         }
@@ -948,6 +1313,7 @@ impl RichEditor {
     /// Called from `commit` after every edit. A typed `/` arms the slash menu;
     /// the next render decides whether it opens.
     pub(super) fn overlay_after_edit(&mut self, edit: &Edit, typing: bool) {
+        self.overlays.table_menu = None;
         if typing && edit.range.is_empty() && edit.insert == "/" {
             self.overlays.slash_pending = Some(edit.selection.end);
         }
@@ -957,48 +1323,45 @@ impl RichEditor {
     /// Scrolling closes the popovers and hides the toolbar and tooltip until
     /// the selection changes.
     pub(super) fn overlay_on_scroll(&mut self) {
-        let had_link = self.overlays.link.is_some();
-        self.overlays_close(had_link);
+        let had_input = self.overlays.link.is_some() || self.overlays.lang_picker.is_some();
+        self.overlays_close(had_input);
         self.overlays.dismissed = Some(self.selection.clone());
     }
 
     /// Handles a key the overlays claim. Returns `true` when it was consumed.
     pub(super) fn overlay_key(&mut self, key: OverlayKey, cx: &mut Context<Self>) -> bool {
         self.overlay_sync_slash();
-        if let Some(menu) = self.overlays.slash {
+        if let Some(mut menu) = self.overlays.slash {
             let ranked = self.slash_ranked();
             let n = ranked.len();
-            match key {
-                OverlayKey::Up | OverlayKey::Down if n > 0 => {
-                    let next = if key == OverlayKey::Up {
-                        (menu.selected + n - 1) % n
-                    } else {
-                        (menu.selected + 1) % n
-                    };
-                    self.overlays.slash = Some(
-                        SlashMenu {
-                            selected: next,
-                            ..menu
-                        }
-                        .reveal(n),
-                    );
+            match menu.list.handle_key(key, n, SLASH_VISIBLE, SLASH_ROW) {
+                Some(ListPopupEvent::Moved) => {
+                    self.overlays.slash = Some(menu);
                     cx.notify();
                     return true;
                 }
-                OverlayKey::Enter | OverlayKey::Tab if n > 0 => {
-                    let item = ranked[menu.selected.min(n - 1)];
+                Some(ListPopupEvent::Picked(pos)) => {
+                    let item = ranked[pos];
                     self.slash_apply(item, cx);
                     return true;
                 }
-                OverlayKey::Escape => {
+                Some(ListPopupEvent::Closed) => {
                     self.overlays.slash = None;
                     cx.notify();
                     return true;
                 }
-                _ => return false,
+                None => return false,
             }
         }
         if key == OverlayKey::Escape {
+            if self.overlays.table_menu.take().is_some() {
+                cx.notify();
+                return true;
+            }
+            if self.overlays.lang_picker.is_some() {
+                self.lang_picker_cancel(cx);
+                return true;
+            }
             if self.overlays.dropdown.is_some() {
                 self.overlays.dropdown = None;
                 cx.notify();
@@ -1076,8 +1439,10 @@ impl RichEditor {
                 if n == 0 && query.ends_with(' ') {
                     self.overlays.slash = None;
                 } else {
-                    let selected = menu.selected.min(n.saturating_sub(1));
-                    self.overlays.slash = Some(SlashMenu { selected, ..menu }.reveal(n));
+                    self.overlays.slash = Some(SlashMenu {
+                        start: menu.start,
+                        list: menu.list.clamp_for(n, SLASH_VISIBLE, SLASH_ROW),
+                    });
                 }
             }
         }
@@ -1091,8 +1456,7 @@ impl RichEditor {
                 if let Some(start) = slash_span(&self.model, &self.content, cursor) {
                     self.overlays.slash = Some(SlashMenu {
                         start,
-                        selected: 0,
-                        top: 0,
+                        list: ListPopupState::default(),
                     });
                 }
             }
@@ -1110,7 +1474,7 @@ impl RichEditor {
             self.overlays.blur_sub = Some(sub);
         }
         if std::mem::take(&mut self.overlays.refocus) {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let link_focused = self
             .overlays
@@ -1118,9 +1482,21 @@ impl RichEditor {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        if !self.focus.is_focused(window) && !link_focused {
+        let lang_focused = self
+            .overlays
+            .lang_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if !self.focus.is_focused(window) && !link_focused && !lang_focused {
             self.overlays_close(false);
             self.overlays.dismissed = None;
+        }
+        if let Some(picker) = self.overlays.lang_picker {
+            if !self.lang_picker_eligible(picker.line) {
+                self.overlays.lang_picker = None;
+                self.overlays.lang_query.clear();
+            }
         }
         if self
             .overlays
@@ -1178,6 +1554,42 @@ impl RichEditor {
                     self.apply_edit(edit, cx);
                 }
             }
+            OverlayCmd::TableInsertRowAbove => {
+                let edit = rich_ops::table_insert_row(&self.content, self.selection.clone(), true);
+                self.run(edit, cx);
+            }
+            OverlayCmd::TableInsertRowBelow => {
+                let edit = rich_ops::table_insert_row(&self.content, self.selection.clone(), false);
+                self.run(edit, cx);
+            }
+            OverlayCmd::TableInsertColLeft => {
+                let edit = rich_ops::table_insert_col(&self.content, self.selection.clone(), true);
+                self.run(edit, cx);
+            }
+            OverlayCmd::TableInsertColRight => {
+                let edit = rich_ops::table_insert_col(&self.content, self.selection.clone(), false);
+                self.run(edit, cx);
+            }
+            OverlayCmd::TableAlign(align) => {
+                let edit = rich_ops::table_set_align(&self.content, self.selection.clone(), align);
+                self.run(edit, cx);
+            }
+            OverlayCmd::TableMoveRow(delta) => {
+                let edit = rich_ops::table_move_row(&self.content, self.selection.clone(), delta);
+                self.run(edit, cx);
+            }
+            OverlayCmd::TableMoveCol(delta) => {
+                let edit = rich_ops::table_move_col(&self.content, self.selection.clone(), delta);
+                self.run(edit, cx);
+            }
+            OverlayCmd::TableDeleteRow => {
+                let edit = rich_ops::table_delete_row(&self.content, self.selection.clone());
+                self.run(edit, cx);
+            }
+            OverlayCmd::TableDeleteCol => {
+                let edit = rich_ops::table_delete_col(&self.content, self.selection.clone());
+                self.run(edit, cx);
+            }
         }
         cx.notify();
     }
@@ -1189,6 +1601,45 @@ impl RichEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if name == "code-lang" || name == "code-lang-open" {
+            let target = self
+                .overlays
+                .lang_picker
+                .map(|p| p.line)
+                .filter(|&l| self.lang_picker_eligible(l))
+                .or_else(|| (0..self.model.lines.len()).find(|&l| self.lang_picker_eligible(l)));
+            if let Some(line) = target {
+                self.open_lang_picker(line, window, cx);
+                return true;
+            }
+            return false;
+        }
+        if let Some(raw) = name.strip_prefix("code-lang ") {
+            let target = self
+                .overlays
+                .lang_picker
+                .map(|p| p.line)
+                .filter(|&l| self.lang_picker_eligible(l))
+                .or_else(|| (0..self.model.lines.len()).find(|&l| self.lang_picker_eligible(l)));
+            if let Some(line) = target {
+                let arg = raw.trim();
+                let resolved = if arg.eq_ignore_ascii_case("plain")
+                    || arg.eq_ignore_ascii_case("plaintext")
+                    || arg.eq_ignore_ascii_case("none")
+                {
+                    ""
+                } else {
+                    arg
+                };
+                if self.overlays.lang_picker.take().is_some() {
+                    self.overlays.lang_query.clear();
+                    self.overlays.refocus = true;
+                }
+                self.apply_fence_lang(line, resolved, cx);
+                return true;
+            }
+            return false;
+        }
         match OverlayCmd::from_name(name) {
             Some(cmd) => {
                 self.overlay_command(cmd, window, cx);
@@ -1196,6 +1647,174 @@ impl RichEditor {
             }
             None => false,
         }
+    }
+
+    // ---- code block language picker ------------------------------------
+
+    fn lang_picker_eligible(&self, line: usize) -> bool {
+        let Some(parsed) = self.model.lines.get(line) else {
+            return false;
+        };
+        if !matches!(parsed.kind, LineKind::FenceOpen { .. }) {
+            return false;
+        }
+        if self.rendered_widget(line).is_some() {
+            return false;
+        }
+        !self.block_touched(self.block_of[line])
+    }
+
+    fn lang_picker_entries(&self) -> Vec<crate::rich_lang_picker::LangEntry> {
+        crate::rich_lang_picker::entries(
+            self.widgets.charts,
+            crate::rich_blocks::is_mermaid_enabled(),
+            crate::rich_blocks::is_katex_enabled(),
+        )
+    }
+
+    fn lang_picker_anchor(&self, line: usize) -> Option<Rect> {
+        let row = self.last_rows.iter().find(|r| r.index == line)?;
+        row.buttons
+            .iter()
+            .find(|b| b.action == Action::CodeLang(line))
+            .map(|b| b.rect)
+            .or(Some(Rect {
+                x: row.col_left + 8.0,
+                y: row.top + 3.0,
+                w: 80.0,
+                h: 17.0,
+            }))
+    }
+
+    pub(super) fn toggle_lang_picker(
+        &mut self,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .overlays
+            .lang_picker
+            .is_some_and(|picker| picker.line == line)
+        {
+            self.lang_picker_cancel(cx);
+            return;
+        }
+        self.open_lang_picker(line, window, cx);
+    }
+
+    pub(super) fn open_lang_picker(
+        &mut self,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.lang_picker_eligible(line) {
+            return;
+        }
+        self.overlays.slash = None;
+        self.overlays.dropdown = None;
+        self.overlays.link = None;
+        self.overlays.refocus = false;
+        self.overlays.lang_query.clear();
+        self.overlays.lang_picker = Some(LangPicker {
+            line,
+            selected: 0,
+            top: 0,
+        });
+        let theme_name = self.theme_name.clone();
+        let input = self.overlays.lang_input.clone();
+        input.update(cx, |e, cx| {
+            let hook = e.on_change.take();
+            e.set_theme(&theme_name, cx);
+            e.set_text("", cx);
+            e.on_change = hook;
+        });
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_lang_picker(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.lang_picker.take().is_some() {
+            self.overlays.lang_query.clear();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn lang_picker_cancel(&mut self, cx: &mut Context<Self>) {
+        if self.overlays.lang_picker.take().is_some() {
+            self.overlays.lang_query.clear();
+            self.overlays.refocus = true;
+        }
+        cx.notify();
+    }
+
+    fn lang_picker_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(picker) = self.overlays.lang_picker else {
+            return;
+        };
+        let entries = self.lang_picker_entries();
+        let ranked = crate::rich_lang_picker::rank_langs(&entries, &self.overlays.lang_query);
+        let n = ranked.len();
+        if n == 0 {
+            return;
+        }
+        let next = (picker.selected.min(n - 1) as isize + delta).rem_euclid(n as isize) as usize;
+        self.overlays.lang_picker = Some(
+            LangPicker {
+                selected: next,
+                ..picker
+            }
+            .reveal(n),
+        );
+        cx.notify();
+    }
+
+    fn lang_picker_apply_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.overlays.lang_picker else {
+            return;
+        };
+        let entries = self.lang_picker_entries();
+        let ranked = crate::rich_lang_picker::rank_langs(&entries, &self.overlays.lang_query);
+        if ranked.is_empty() {
+            return;
+        }
+        let entry_idx = ranked[picker.selected.min(ranked.len() - 1)];
+        self.lang_picker_apply_index(entry_idx, cx);
+    }
+
+    fn lang_picker_apply_index(&mut self, entry_idx: usize, cx: &mut Context<Self>) {
+        let Some(picker) = self.overlays.lang_picker.take() else {
+            return;
+        };
+        let entries = self.lang_picker_entries();
+        let Some(entry) = entries.get(entry_idx) else {
+            self.overlays.lang_query.clear();
+            self.overlays.refocus = true;
+            cx.notify();
+            return;
+        };
+        let fence = entry.fence.clone();
+        self.overlays.lang_query.clear();
+        self.overlays.refocus = true;
+        self.apply_fence_lang(picker.line, &fence, cx);
+    }
+
+    fn apply_fence_lang(&mut self, line: usize, lang: &str, cx: &mut Context<Self>) {
+        let Some(line_info) = self.model.lines.get(line) else {
+            cx.notify();
+            return;
+        };
+        let offset = line_info.range.start;
+        let Some(mut edit) = crate::rich_lang_picker::set_fence_lang(&self.content, offset, lang)
+        else {
+            cx.notify();
+            return;
+        };
+        edit.selection = crate::rich_lang_picker::shift_selection(self.selection.clone(), &edit);
+        self.apply_edit(edit, cx);
+        self.follow_caret = false;
     }
 
     /// Cmd-K: opens the URL popover, prefilled when the caret is in a link.
@@ -1211,6 +1830,7 @@ impl RichEditor {
             .unwrap_or_default();
         self.overlays.dropdown = None;
         self.overlays.slash = None;
+        self.overlays.refocus = false;
         self.overlays.link_url = url.clone();
         self.overlays.link = Some(LinkPopover {
             target,
@@ -1229,7 +1849,7 @@ impl RichEditor {
             e.select(0..len, cx);
         });
         let handle = input.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -1266,7 +1886,7 @@ impl RichEditor {
     /// Wraps the editor in a container with the overlays as siblings of it.
     pub(super) fn overlay_wrap(
         &mut self,
-        root: Div,
+        root: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1281,15 +1901,16 @@ impl RichEditor {
         let mut out = Vec::new();
 
         if self.content.is_empty() && self.marked.is_none() {
-            let col_w = (self.view_width - 2.0 * SIDE_PAD).clamp(120.0, COLUMN_MAX);
+            let m = self.metrics();
+            let col_w = (self.view_width - 2.0 * m.side_pad()).clamp(120.0, m.column_max());
             let col_left = ((self.view_width - col_w) / 2.0).max(0.0);
             out.push(
                 div()
                     .absolute()
                     .left(px(col_left))
-                    .top(px(TOP_PAD))
-                    .text_size(px(BODY_SIZE))
-                    .line_height(px(BODY_LH))
+                    .top(px(m.top_pad()))
+                    .text_size(px(m.body()))
+                    .line_height(px(m.body_lh()))
                     .text_color(t.muted)
                     .child("Start writing…")
                     .into_any_element(),
@@ -1328,6 +1949,18 @@ impl RichEditor {
             }
         }
 
+        if let Some(picker) = self.overlays.lang_picker {
+            if let Some(anchor) = self.lang_picker_anchor(picker.line) {
+                let entries = self.lang_picker_entries();
+                let ranked =
+                    crate::rich_lang_picker::rank_langs(&entries, &self.overlays.lang_query);
+                let rows = ranked.len().clamp(1, LANG_VISIBLE);
+                let h = 28.0 + 4.0 + 8.0 + rows as f32 * LANG_ROW + 2.0;
+                let (x, y) = place_left_popup(anchor, (LANG_W, h), view);
+                out.push(self.lang_picker_el(&t, (x, y), picker, &entries, &ranked, cx));
+            }
+        }
+
         if let Some(pop) = self.overlays.link.clone() {
             if let Some(anchor) = self.caret_rect(self.cursor(), self.at_row_end) {
                 let (x, y) = place_popup(anchor, (LINK_W, LINK_H), view, true);
@@ -1341,6 +1974,10 @@ impl RichEditor {
                 let (x, y) = place_popup(anchor, (TIP_W, TIP_H), view, true);
                 out.push(self.tooltip_el(&t, (x, y), url, cx));
             }
+        }
+
+        if let Some(menu) = self.overlays.table_menu {
+            out.push(self.table_menu_el(&t, menu, cx));
         }
         out
     }
@@ -1476,6 +2113,68 @@ impl RichEditor {
         panel.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn list_popup_el(
+        &self,
+        t: &Theme,
+        at: (f32, f32),
+        width: f32,
+        row_h: f32,
+        visible: usize,
+        list: ListPopupState,
+        rows: &[ListPopupRow],
+        empty_label: &'static str,
+        on_scroll: impl Fn(&mut Self, &gpui::ScrollEvent, &mut Context<Self>) + 'static,
+        on_hover: impl Fn(&mut Self, usize, &mut Context<Self>) + Clone + 'static,
+        on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let top = list
+            .top
+            .clamp(0, ListPopupState::max_top(rows.len(), visible, row_h));
+        let first = (top as f32 / row_h).floor() as usize;
+        let mut panel = panel(t)
+            .left(px(at.0))
+            .top(px(at.1))
+            .w(px(width))
+            .p_1()
+            .on_scroll(cx.listener(move |this, event, _, cx| {
+                on_scroll(this, event, cx);
+                cx.stop_propagation();
+            }));
+        if rows.is_empty() {
+            panel = panel.child(
+                div()
+                    .h(px(row_h))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .text_color(t.muted)
+                    .child(empty_label),
+            );
+        }
+        for (pos, row) in rows.iter().enumerate().skip(first).take(visible) {
+            let active = pos == list.selected;
+            let on_hover = on_hover.clone();
+            let on_pick = on_pick.clone();
+            let item_index = row.item_index;
+            panel = panel.child(
+                menu_row(row.id.clone(), row.label, row.icon, active, t)
+                    .h(px(row_h))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            on_hover(this, pos, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        on_pick(this, item_index, window, cx);
+                    })),
+            );
+        }
+        panel.into_any_element()
+    }
+
     fn slash_el(
         &self,
         t: &Theme,
@@ -1483,74 +2182,364 @@ impl RichEditor {
         ranked: &[usize],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let menu = self.overlays.slash;
-        let selected = menu.map(|m| m.selected).unwrap_or(0);
-        let top = menu
-            .map(|m| m.top)
-            .unwrap_or(0)
-            .clamp(0, SlashMenu::max_top(ranked.len()));
-        let first = (top as f32 / SLASH_ROW).floor() as usize;
-        let mut panel = panel(t)
-            .left(px(at.0))
-            .top(px(at.1))
-            .w(px(SLASH_W))
-            .p_1()
-            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+        let list = self.overlays.slash.map(|m| m.list).unwrap_or_default();
+        let rows: Vec<ListPopupRow> = ranked
+            .iter()
+            .map(|&index| {
+                let item = &SLASH_ITEMS[index];
+                ListPopupRow {
+                    id: format!("rich-slash-{index}"),
+                    label: item.label,
+                    icon: Some(item.icon),
+                    item_index: index,
+                }
+            })
+            .collect();
+        self.list_popup_el(
+            t,
+            at,
+            SLASH_W,
+            SLASH_ROW,
+            SLASH_VISIBLE,
+            list,
+            &rows,
+            "No matching blocks",
+            |this, event, cx| {
                 // The panel blocks the mouse, so the wheel scrolls the list, not the page.
                 let n = this.slash_ranked().len();
                 if let Some(menu) = this.overlays.slash {
                     let delta = f32::from(event.delta.pixel_delta(px(SLASH_ROW)).y);
-                    let top = (menu.top - delta as i32).clamp(0, SlashMenu::max_top(n));
-                    if top != menu.top {
-                        this.overlays.slash = Some(SlashMenu { top, ..menu });
+                    let next = menu.list.scroll_by(delta, n, SLASH_VISIBLE, SLASH_ROW);
+                    if next != menu.list {
+                        this.overlays.slash = Some(SlashMenu {
+                            start: menu.start,
+                            list: next,
+                        });
+                        cx.notify();
+                    }
+                }
+            },
+            |this, pos, cx| {
+                if let Some(menu) = this.overlays.slash {
+                    if menu.list.selected != pos {
+                        this.overlays.slash = Some(SlashMenu {
+                            start: menu.start,
+                            list: ListPopupState {
+                                selected: pos,
+                                ..menu.list
+                            },
+                        });
+                        cx.notify();
+                    }
+                }
+            },
+            |this, index, window, cx| {
+                this.overlay_command(OverlayCmd::SlashItem(index), window, cx);
+            },
+            cx,
+        )
+    }
+
+    fn table_menu_el(
+        &self,
+        t: &Theme,
+        menu: TableContextMenu,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entries = table_menu_entries(&menu);
+        let content_h: f32 = entries
+            .iter()
+            .map(|e| {
+                if e.op.is_none() {
+                    TABLE_MENU_SEP
+                } else {
+                    TABLE_MENU_ROW
+                }
+            })
+            .sum::<f32>()
+            + 8.0;
+        let left = menu.pos.0.clamp(
+            POPUP_MARGIN,
+            (self.view_width - TABLE_MENU_W - POPUP_MARGIN).max(POPUP_MARGIN),
+        );
+        let top = if menu.pos.1 + content_h + POPUP_MARGIN <= self.view_height {
+            menu.pos.1.max(POPUP_MARGIN)
+        } else {
+            (menu.pos.1 - content_h).clamp(
+                POPUP_MARGIN,
+                (self.view_height - content_h - POPUP_MARGIN).max(POPUP_MARGIN),
+            )
+        };
+
+        let line = menu.line;
+        let rows: Vec<AnyElement> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let Some(op) = entry.op else {
+                    return div()
+                        .h(px(1.0))
+                        .mx_2()
+                        .my(px(4.0))
+                        .bg(t.border)
+                        .into_any_element();
+                };
+                let colour = if entry.danger {
+                    t.danger
+                } else if entry.active {
+                    t.accent
+                } else {
+                    t.fg
+                };
+                let icon_colour = if entry.danger {
+                    t.danger
+                } else if entry.active {
+                    t.accent
+                } else {
+                    t.muted
+                };
+                let mut row = div()
+                    .id(SharedString::from(format!("rich-table-menu-{i}")))
+                    .h(px(TABLE_MENU_ROW))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .rounded(px(5.0))
+                    .text_size(px(12.0))
+                    .text_color(colour)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .children(entry.icon.map(|name| {
+                                crate::app_icon::icon(name, 14.0).text_color(icon_colour)
+                            }))
+                            .child(entry.label),
+                    )
+                    .children(
+                        entry
+                            .active
+                            .then(|| crate::app_icon::icon("tick02", 13.0).text_color(t.accent)),
+                    );
+                if entry.disabled {
+                    row = row.opacity(0.4);
+                } else {
+                    let hover = t.hover;
+                    row = row
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.overlays.table_menu = None;
+                            this.run_action(Action::Table(line, op), window, cx);
+                        }));
+                }
+                row.into_any_element()
+            })
+            .collect();
+
+        let panel = panel(t)
+            .left(px(left))
+            .top(px(top))
+            .w(px(TABLE_MENU_W))
+            .p_1()
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .children(rows);
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(
+                div()
+                    .id("rich-table-menu-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.overlays.table_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.overlays.table_menu = None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn lang_picker_el(
+        &self,
+        t: &Theme,
+        at: (f32, f32),
+        picker: LangPicker,
+        entries: &[crate::rich_lang_picker::LangEntry],
+        ranked: &[usize],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = picker.selected.min(ranked.len().saturating_sub(1));
+        let top = picker.top.clamp(0, LangPicker::max_top(ranked.len()));
+        let first = (top as f32 / LANG_ROW).floor() as usize;
+        let search = div()
+            .h(px(28.0))
+            .px_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.bg)
+            .overflow_hidden()
+            .child(crate::app_icon::icon("search01", 13.0).text_color(t.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.overlays.lang_input.clone()),
+            );
+        let mut root = panel(t)
+            .left(px(at.0))
+            .top(px(at.1))
+            .w(px(LANG_W))
+            .p_1()
+            .gap_1()
+            .capture_action::<crate::editor::Up>(cx.listener(
+                |this, _: &crate::editor::Up, _, cx| {
+                    this.lang_picker_move(-1, cx);
+                },
+            ))
+            .capture_action::<crate::editor::Down>(cx.listener(
+                |this, _: &crate::editor::Down, _, cx| {
+                    this.lang_picker_move(1, cx);
+                },
+            ))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let m = event.keystroke.modifiers;
+                if m.platform || m.control || m.alt || m.function || m.shift {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        this.lang_picker_move(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        this.lang_picker_move(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "tab" => {
+                        this.lang_picker_apply_selected(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                let entries = this.lang_picker_entries();
+                let n =
+                    crate::rich_lang_picker::rank_langs(&entries, &this.overlays.lang_query).len();
+                if let Some(picker) = this.overlays.lang_picker {
+                    let delta = f32::from(event.delta.pixel_delta(px(LANG_ROW)).y);
+                    let top = (picker.top - delta as i32).clamp(0, LangPicker::max_top(n));
+                    if top != picker.top {
+                        this.overlays.lang_picker = Some(LangPicker { top, ..picker });
                         cx.notify();
                     }
                 }
                 cx.stop_propagation();
-            }));
+            }))
+            .child(search);
+
         if ranked.is_empty() {
-            panel = panel.child(
+            root = root.child(
                 div()
-                    .h(px(SLASH_ROW))
+                    .h(px(LANG_ROW))
                     .px_2()
                     .flex()
                     .items_center()
                     .text_size(px(12.0))
                     .text_color(t.muted)
-                    .child("No matching blocks"),
+                    .child("No matching languages"),
             );
         }
-        for (pos, &index) in ranked.iter().enumerate().skip(first).take(SLASH_VISIBLE) {
-            let item = &SLASH_ITEMS[index];
+
+        let hover = t.hover;
+        for (pos, &entry_idx) in ranked.iter().enumerate().skip(first).take(LANG_VISIBLE) {
+            let entry = &entries[entry_idx];
             let active = pos == selected;
-            panel = panel.child(
-                menu_row(
-                    format!("rich-slash-{index}"),
-                    item.label,
-                    Some(item.icon),
-                    active,
-                    t,
+            let mut row = div()
+                .id(SharedString::from(format!("rich-lang-{entry_idx}")))
+                .h(px(LANG_ROW))
+                .px_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded(px(5.0))
+                .text_size(px(12.0))
+                .text_color(if active { t.accent } else { t.fg })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover));
+            if active {
+                row = row.bg(t.accent_soft);
+            }
+            row = row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(entry.name.clone()),
                 )
-                .h(px(SLASH_ROW))
+                .when(!entry.fence.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(if active { t.accent } else { t.muted })
+                            .child(entry.fence.clone()),
+                    )
+                })
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if *hovered {
-                        if let Some(menu) = this.overlays.slash {
-                            if menu.selected != pos {
-                                this.overlays.slash = Some(SlashMenu {
+                        if let Some(picker) = this.overlays.lang_picker {
+                            if picker.selected != pos {
+                                this.overlays.lang_picker = Some(LangPicker {
                                     selected: pos,
-                                    ..menu
+                                    ..picker
                                 });
                                 cx.notify();
                             }
                         }
                     }
                 }))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.overlay_command(OverlayCmd::SlashItem(index), window, cx)
-                })),
-            );
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.lang_picker_apply_index(entry_idx, cx)
+                }));
+            root = root.child(row);
         }
-        panel.into_any_element()
+        root.into_any_element()
     }
 
     fn link_el(
@@ -2255,8 +3244,122 @@ mod tests {
             OverlayCmd::from_name("slash-3"),
             Some(OverlayCmd::SlashItem(3))
         );
+        assert_eq!(
+            OverlayCmd::from_name("table-insert-row-above"),
+            Some(OverlayCmd::TableInsertRowAbove)
+        );
+        assert_eq!(
+            OverlayCmd::from_name("table-align-center"),
+            Some(OverlayCmd::TableAlign(Align::Center))
+        );
+        assert_eq!(
+            OverlayCmd::from_name("table-align-none"),
+            Some(OverlayCmd::TableAlign(Align::Default))
+        );
+        assert_eq!(
+            OverlayCmd::from_name("table-move-row-up"),
+            Some(OverlayCmd::TableMoveRow(-1))
+        );
+        assert_eq!(
+            OverlayCmd::from_name("table-move-col-right"),
+            Some(OverlayCmd::TableMoveCol(1))
+        );
+        assert_eq!(
+            OverlayCmd::from_name("table-delete-col"),
+            Some(OverlayCmd::TableDeleteCol)
+        );
         assert_eq!(OverlayCmd::from_name("slash-99"), None);
         assert_eq!(OverlayCmd::from_name("nope"), None);
+    }
+
+    #[test]
+    fn rank_items_and_list_popup_state_are_reusable() {
+        let langs = [
+            ("Rust", "rs cargo"),
+            ("TypeScript", "ts tsx"),
+            ("Python", "py python3"),
+            ("JavaScript", "js jsx"),
+        ];
+        assert_eq!(rank_items(langs.iter().copied(), ""), vec![0, 1, 2, 3]);
+        assert_eq!(rank_items(langs.iter().copied(), "ts"), vec![1]);
+        assert_eq!(rank_items(langs.iter().copied(), "script"), vec![1, 3]);
+
+        let mut list = ListPopupState::default();
+        assert_eq!(
+            list.handle_key(OverlayKey::Up, 4, 2, 24.0),
+            Some(ListPopupEvent::Moved)
+        );
+        assert_eq!(list.selected, 3);
+        assert_eq!(list.top, 48);
+        assert_eq!(
+            list.handle_key(OverlayKey::Down, 4, 2, 24.0),
+            Some(ListPopupEvent::Moved)
+        );
+        assert_eq!(list.selected, 0);
+        assert_eq!(list.top, 0);
+        assert_eq!(
+            list.handle_key(OverlayKey::Enter, 4, 2, 24.0),
+            Some(ListPopupEvent::Picked(0))
+        );
+        assert_eq!(
+            list.handle_key(OverlayKey::Tab, 4, 2, 24.0),
+            Some(ListPopupEvent::Picked(0))
+        );
+        assert_eq!(
+            list.handle_key(OverlayKey::Escape, 4, 2, 24.0),
+            Some(ListPopupEvent::Closed)
+        );
+    }
+
+    #[test]
+    fn table_context_menu_disables_inapplicable_items() {
+        let header_menu = TableContextMenu {
+            line: 0,
+            row: Some(0),
+            col: Some(0),
+            total_rows: 3,
+            total_cols: 2,
+            col_align: Some(Align::Left),
+            pos: (100.0, 100.0),
+        };
+        let entries = table_menu_entries(&header_menu);
+        let disabled = |label: &str| entries.iter().find(|e| e.label == label).unwrap().disabled;
+        assert!(disabled("Insert row above"));
+        assert!(!disabled("Insert row below"));
+        assert!(disabled("Move row up"));
+        assert!(disabled("Move row down"));
+        assert!(disabled("Delete row"));
+        assert!(disabled("Move column left"));
+        assert!(!disabled("Move column right"));
+        assert!(!disabled("Delete column"));
+        assert!(
+            entries
+                .iter()
+                .find(|e| e.label == "Align column: Left")
+                .unwrap()
+                .active
+        );
+
+        // Single-column body row 1 (first of 2 body rows) on row strip (col = None).
+        let row_strip = TableContextMenu {
+            line: 0,
+            row: Some(1),
+            col: None,
+            total_rows: 3,
+            total_cols: 1,
+            col_align: None,
+            pos: (100.0, 100.0),
+        };
+        let entries2 = table_menu_entries(&row_strip);
+        let disabled2 = |label: &str| entries2.iter().find(|e| e.label == label).unwrap().disabled;
+        assert!(!disabled2("Insert row above"));
+        assert!(!disabled2("Insert row below"));
+        assert!(disabled2("Move row up"), "first body row cannot move up");
+        assert!(!disabled2("Move row down"));
+        assert!(!disabled2("Delete row"));
+        assert!(disabled2("Insert column left"));
+        assert!(disabled2("Delete column"));
+        assert!(disabled2("Align column: Left"));
     }
 }
 
@@ -2270,51 +3373,66 @@ mod slash_scroll_tests {
         let row = SLASH_ROW as i32;
         let menu = SlashMenu {
             start: 0,
-            selected: 0,
-            top: 0,
+            list: ListPopupState::default(),
         };
         assert_eq!(
             SlashMenu {
-                selected: SLASH_VISIBLE - 1,
+                list: ListPopupState {
+                    selected: SLASH_VISIBLE - 1,
+                    ..menu.list
+                },
                 ..menu
             }
             .reveal(n)
+            .list
             .top,
             0
         );
         assert_eq!(
             SlashMenu {
-                selected: SLASH_VISIBLE,
+                list: ListPopupState {
+                    selected: SLASH_VISIBLE,
+                    ..menu.list
+                },
                 ..menu
             }
             .reveal(n)
+            .list
             .top,
             row
         );
         // Table is the 10th item: reachable and visible with the keyboard.
         let table = SLASH_ITEMS.iter().position(|i| i.label == "Table").unwrap();
         let shown = SlashMenu {
-            selected: table,
+            list: ListPopupState {
+                selected: table,
+                ..menu.list
+            },
             ..menu
         }
         .reveal(n);
-        let first = (shown.top / row) as usize;
+        let first = (shown.list.top / row) as usize;
         assert!(table >= first && table < first + SLASH_VISIBLE);
         // The last item is the last row of the window, and scrolling cannot go past it.
         let last = SlashMenu {
-            selected: n - 1,
-            top: 10_000,
             start: 0,
+            list: ListPopupState {
+                selected: n - 1,
+                top: 10_000,
+            },
         }
         .reveal(n);
-        assert_eq!(last.top, SlashMenu::max_top(n));
+        assert_eq!(last.list.top, SlashMenu::max_top(n));
         assert_eq!(
             SlashMenu {
-                selected: 0,
-                top: 500,
-                start: 0
+                start: 0,
+                list: ListPopupState {
+                    selected: 0,
+                    top: 500,
+                },
             }
             .reveal(n)
+            .list
             .top,
             0
         );

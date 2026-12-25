@@ -397,7 +397,7 @@ pub fn window_options_with_env(
         Os::Mac | Os::Windows => None,
     };
     let default_theme = Theme::for_name(crate::theme::DEFAULT_THEME, WindowAppearance::Light)
-        .with_glass_native(crate::theme::DEFAULT_GLASS, native_glass);
+        .with_glass_native(true, native_glass);
     let window_background =
         window_background_for(os, wayland_display, &default_theme, native_glass, false);
     WindowOptions {
@@ -734,6 +734,7 @@ pub fn decorate_window(content: AnyElement, chrome: &Chrome, theme: &Theme) -> A
                     blur_radius: shadow_size / 2.0,
                     spread_radius: px(0.0),
                     offset: point(px(0.0), px(0.0)),
+                    inset: false,
                 }])
             })
             .on_mouse_move(|_e, _, cx| {

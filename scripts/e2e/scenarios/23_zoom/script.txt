@@ -1,0 +1,19 @@
+wait 100
+state {out}/s1_default.txt
+shot zoom_1_0.png
+zoom 1.5
+wait 100
+state {out}/s2_zoom_15.txt
+shot zoom_1_5.png
+key cmd-=
+state {out}/s3_zoom_in.txt
+key cmd-+
+state {out}/s3b_zoom_plus.txt
+key cmd--
+state {out}/s4_zoom_out.txt
+key cmd-0
+state {out}/s5_reset.txt
+key cmd-e
+key cmd-=
+state {out}/s6_plain.txt
+quit

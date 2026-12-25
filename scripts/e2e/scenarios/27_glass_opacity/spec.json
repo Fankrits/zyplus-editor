@@ -1,0 +1,33 @@
+{
+  "description": "Glass is always on (an old glass=false session is ignored) and its opacity setting changes, clamps and persists",
+  "fixtures": [
+    {"src": "sample.md", "dst": "sample.md"}
+  ],
+  "checks": [
+    {
+      "type": "state_equals",
+      "file": "s1_default.txt",
+      "expected": {"glass": "true", "glass_opacity": "0.82"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s2_half.txt",
+      "expected": {"glass": "true", "glass_opacity": "0.50"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s3_clamped_max.txt",
+      "expected": {"glass_opacity": "1.00"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s4_clamped_min.txt",
+      "expected": {"glass_opacity": "0.30"}
+    },
+    {
+      "type": "json_valid",
+      "path": "{app_data}/Zyplus-session/session.json",
+      "expected_keys": ["glass_opacity"]
+    }
+  ]
+}

@@ -27,8 +27,13 @@
 )]
 
 mod anim;
+// cocoa is deprecated in favour of objc2; migrate these call sites together.
+#[allow(deprecated)]
 mod app_icon;
 mod chart;
+// cocoa is deprecated in favour of objc2; migrate these call sites together.
+#[allow(deprecated)]
+mod clipboard_html;
 mod csv_view;
 mod diagram_cache;
 mod editor;
@@ -36,12 +41,15 @@ mod export_pdf;
 mod fullscreen_view;
 mod highlight;
 mod history;
+mod html_paste;
 mod json_ops;
 mod json_query;
 mod json_view;
 mod keymap;
 mod math;
 mod mermaid;
+// cocoa is deprecated in favour of objc2; migrate these call sites together.
+#[allow(deprecated)]
 mod native_glass;
 mod nav;
 mod os;
@@ -50,6 +58,9 @@ mod platform;
 mod preview;
 mod rich_blocks;
 mod rich_editor;
+mod rich_fold;
+mod rich_images;
+mod rich_lang_picker;
 mod rich_model;
 mod rich_ops;
 pub(crate) mod rich_table;
@@ -66,17 +77,19 @@ mod view_kind;
 mod window_chrome;
 mod wrap_layout;
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    actions, div, px, rgb, size, AnimationExt, AnyElement, App, Application, Bounds, ClipboardItem,
+    actions, canvas, div, px, rgb, size, AnimationExt, AnyElement, App, Bounds, ClipboardItem,
     Context, Div, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, PathPromptOptions, Rgba, ScrollHandle, SharedString, Stateful, Window,
-    WindowControlArea, WindowOptions,
+    MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, Rgba, ScrollHandle, SharedString,
+    Stateful, Window, WindowControlArea, WindowOptions,
 };
 
 use csv_view::CsvView;
@@ -100,6 +113,9 @@ actions!(
         PrevTab,
         ToggleSidebar,
         ToggleMode,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         OpenFile,
         OpenFolder,
         Find,
@@ -364,6 +380,16 @@ fn cancel_reporter(workspace: Entity<Zyplus>) -> Box<dyn Fn(&mut App)> {
     })
 }
 
+fn notice_reporter(workspace: Entity<Zyplus>) -> Box<dyn Fn(&str, &mut App)> {
+    Box::new(move |msg, cx| {
+        let msg = msg.to_string();
+        let workspace = workspace.clone();
+        cx.defer(move |cx| {
+            workspace.update(cx, |this, cx| this.set_notice(msg, true, cx));
+        });
+    })
+}
+
 #[derive(Clone)]
 enum MenuAction {
     NewFile(String),
@@ -434,6 +460,13 @@ struct MenuState {
     x: f32,
     y: f32,
     items: Vec<MenuItem>,
+}
+
+/// The sliders on the Appearance settings page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slider {
+    GlassOpacity,
+    TextSize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -550,7 +583,14 @@ struct Zyplus {
     error: Option<SharedString>,
     focus_placed: bool,
     theme_name: String,
-    glass: bool,
+    /// Alpha of the frosted frame wash (glass itself is always on).
+    glass_opacity: f32,
+    editor_zoom: f32,
+    /// Settings slider being dragged, if any.
+    slider_drag: Option<Slider>,
+    /// Where each settings slider track was last painted (window coordinates).
+    opacity_track: Rc<Cell<Bounds<Pixels>>>,
+    zoom_track: Rc<Cell<Bounds<Pixels>>>,
     /// Cached `WAYLAND_DISPLAY` on Linux so we do not query the environment every frame.
     wayland_display: Option<String>,
     /// Last backdrop appearance sent to `window.set_background_appearance`.
@@ -768,27 +808,19 @@ fn live_name_error(typed: &str) -> Option<String> {
     }
 }
 
-/// Picks the initial `(theme_name, glass)` pair from a stored session:
-/// - Fresh installs (`None`, `None`) default to `("system", true)`.
-/// - Legacy `"glass"` sessions migrate to `("system", true)`.
-/// - Valid stored theme ids are preserved with their stored `glass` flag
-///   (defaulting to `theme::DEFAULT_GLASS` when omitted).
-/// - Empty or unknown theme ids fall back to `theme::DEFAULT_THEME`.
-fn initial_theme_and_glass(
-    stored_theme: Option<&str>,
-    stored_glass: Option<bool>,
-) -> (String, bool) {
-    let glass = stored_glass.unwrap_or(theme::DEFAULT_GLASS);
-    match stored_theme {
-        Some("glass") => (theme::DEFAULT_THEME.to_string(), true),
-        Some(id) if theme::THEMES.iter().any(|option| option.id == id) => (id.to_string(), glass),
-        _ => (theme::DEFAULT_THEME.to_string(), glass),
+/// Picks the initial theme id from a stored session: valid ids are kept, the
+/// legacy `"glass"` id (glass is now an orthogonal, always-on setting), empty
+/// and unknown ids fall back to `theme::DEFAULT_THEME`.
+fn initial_theme(stored: Option<&str>) -> String {
+    match stored {
+        Some(id) if theme::THEMES.iter().any(|option| option.id == id) => id.to_string(),
+        _ => theme::DEFAULT_THEME.to_string(),
     }
 }
 
-/// Subtitle for Settings → Appearance → Glass, naming the active OS backdrop
-/// blur mechanism.
-fn glass_toggle_description(os: platform::Os) -> &'static str {
+/// Subtitle for Settings → Appearance → Glass opacity, naming the active OS
+/// backdrop blur mechanism.
+fn glass_description(os: platform::Os) -> &'static str {
     match os {
         platform::Os::Mac => {
             "Translucent frame and sidebar using Liquid Glass on macOS 26+, vibrancy blur on older macOS. Works with every theme."
@@ -907,7 +939,7 @@ fn actions_menu_items(path: &str, dirty: bool, on_disk: bool) -> Vec<MenuItem> {
 
 impl Zyplus {
     fn new(cx: &mut Context<Self>) -> Self {
-        let (default_theme, default_glass) = initial_theme_and_glass(None, None);
+        let default_theme = initial_theme(None);
         let mut this = Self {
             focus: cx.focus_handle(),
             next_tab_id: 1,
@@ -923,7 +955,11 @@ impl Zyplus {
             error: None,
             focus_placed: false,
             theme_name: default_theme,
-            glass: default_glass,
+            glass_opacity: theme::GLASS_OPACITY_DEFAULT,
+            editor_zoom: rich_editor::ZOOM_DEFAULT,
+            slider_drag: None,
+            opacity_track: Rc::default(),
+            zoom_track: Rc::default(),
             wayland_display: window_chrome::wayland_display_env(platform::Os::current()),
             window_background: None,
             native_glass: native_glass::NativeGlass::default(),
@@ -979,11 +1015,11 @@ impl Zyplus {
         let mut migrated_theme = false;
         if let Some(stored) = stored {
             let had_content = !stored.roots.is_empty() || !stored.tabs.is_empty();
-            let (theme_name, glass) =
-                initial_theme_and_glass(Some(&stored.theme), Some(stored.glass));
+            let theme_name = initial_theme(Some(&stored.theme));
             migrated_theme = stored.theme == "glass";
             this.theme_name = theme_name;
-            this.glass = glass;
+            this.glass_opacity = theme::clamp_glass_opacity(stored.glass_opacity);
+            this.editor_zoom = rich_editor::clamp_zoom(stored.editor_zoom);
             this.autosave = stored.autosave;
             this.sidebar_collapsed = stored.sidebar_collapsed;
             this.sidebar_anim
@@ -1112,6 +1148,7 @@ impl Zyplus {
         let tab_id = self.tabs[index].id;
         let theme_name = self.theme_name.clone();
         let glass = self.effective_glass();
+        let editor_zoom = self.editor_zoom;
         let charts = self.extension_enabled("chart");
         let mermaid = self.extension_enabled("mermaid");
         let katex = self.extension_enabled("katex");
@@ -1120,6 +1157,7 @@ impl Zyplus {
             let mut editor = RichEditor::new(cx);
             editor.theme_name = theme_name;
             editor.glass = glass;
+            editor.set_zoom(editor_zoom, cx);
             editor.set_file_path(Some(std::path::PathBuf::from(&path)), cx);
             editor.set_charts_enabled(charts, cx);
             editor.set_mermaid_enabled(mermaid, cx);
@@ -1130,22 +1168,24 @@ impl Zyplus {
         rich.update(cx, |editor, _| {
             editor.on_change = Some(edit_reporter(workspace.clone(), tab_id));
             editor.on_fullscreen = Some(fullscreen_reporter(workspace.clone()));
-            editor.on_cancel = Some(cancel_reporter(workspace));
+            editor.on_cancel = Some(cancel_reporter(workspace.clone()));
+            editor.on_notice = Some(notice_reporter(workspace));
         });
         self.tabs[index].rich = Some(rich);
     }
 
+    /// Glass is always on; this is false only where the OS cannot blur the backdrop.
     fn effective_glass(&self) -> bool {
-        self.glass
-            && window_chrome::supports_window_blur(
-                platform::Os::current(),
-                self.wayland_display.as_deref(),
-            )
+        window_chrome::supports_window_blur(
+            platform::Os::current(),
+            self.wayland_display.as_deref(),
+        )
     }
 
     fn theme(&self, window: &Window, native_glass: bool) -> Theme {
         Theme::for_name(&self.theme_name, window.appearance())
-            .with_glass_native(self.glass, native_glass)
+            .with_glass_native(true, native_glass)
+            .with_frame_opacity(self.glass_opacity)
     }
 
     /// Moves keyboard focus into the dialog that just opened: its name field,
@@ -1155,9 +1195,9 @@ impl Zyplus {
         match &self.modal {
             Some(Modal::Rename { input, .. }) | Some(Modal::NewFolder { input, .. }) => {
                 let handle = input.read(cx).focus_handle(cx);
-                window.focus(&handle);
+                window.focus(&handle, cx);
             }
-            Some(_) => window.focus(&self.focus),
+            Some(_) => window.focus(&self.focus, cx),
             None => {}
         }
     }
@@ -1165,9 +1205,9 @@ impl Zyplus {
     fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.active_tab() {
             let handle = tab.focus_handle(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
         } else {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -1197,9 +1237,11 @@ impl Zyplus {
             autosave: self.autosave,
             open_folders: self.open_folders.iter().cloned().collect(),
             theme: self.theme_name.clone(),
-            glass: self.glass,
+            glass_opacity: self.glass_opacity,
+            editor_zoom: self.editor_zoom,
             disabled_extensions: self.disabled_extensions.iter().cloned().collect(),
             folder_order: self.folder_order.clone(),
+            ..session::Session::default()
         };
         let _ = session::save(&stored);
     }
@@ -1235,6 +1277,7 @@ impl Zyplus {
         };
         let theme_name = self.theme_name.clone();
         let glass = self.effective_glass();
+        let editor_zoom = self.editor_zoom;
         let workspace = cx.entity();
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -1250,8 +1293,9 @@ impl Zyplus {
                     }
                 });
                 let text = csv.read(cx).text_editor();
-                text.update(cx, |editor, _| {
+                text.update(cx, |editor, cx| {
                     editor.on_cancel = Some(cancel_reporter(workspace.clone()));
+                    editor.set_zoom(editor_zoom, cx);
                 });
                 let mode = csv.read(cx).mode();
                 (TabView::Csv(csv), mode)
@@ -1266,8 +1310,9 @@ impl Zyplus {
                     }
                 });
                 let text = json.read(cx).text_editor();
-                text.update(cx, |editor, _| {
+                text.update(cx, |editor, cx| {
                     editor.on_cancel = Some(cancel_reporter(workspace.clone()));
+                    editor.set_zoom(editor_zoom, cx);
                 });
                 let mode = json.read(cx).mode();
                 (TabView::Json(json), mode)
@@ -1278,6 +1323,7 @@ impl Zyplus {
                     editor.set_text(&content, cx);
                     editor.theme_name = theme_name.clone();
                     editor.glass = glass;
+                    editor.set_zoom(editor_zoom, cx);
                     editor
                 });
                 editor.update(cx, |editor, cx| {
@@ -1621,8 +1667,8 @@ impl Zyplus {
     /// Applies a click on a sidebar row like react-arborist: Command/Ctrl toggles the
     /// row, Shift extends from the anchor, a plain click selects only this row.
     /// Returns true for a plain click, which also activates the row.
-    fn click_row(&mut self, id: &str, modifiers: &gpui::Modifiers) -> bool {
-        if modifiers.secondary() {
+    fn click_row(&mut self, id: &str, modifiers: &gpui::Modifiers, cx: &App) -> bool {
+        if modifiers.secondary(cx) {
             if self.sel.contains(id) {
                 self.sel.deselect(id);
             } else {
@@ -1697,13 +1743,19 @@ impl Zyplus {
     }
 
     /// Moves the keyboard cursor to the row at `index` and scrolls it into view.
-    fn tree_focus_index(&mut self, rows: &[tree::Row], index: usize, window: &mut Window) {
+    fn tree_focus_index(
+        &mut self,
+        rows: &[tree::Row],
+        index: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         if let Some(row) = rows.get(index) {
             self.sel.set_focus(&row.id);
             self.scroll_tree_to(index);
         }
         self.refocus_editor = false;
-        window.focus(&self.tree_focus);
+        window.focus(&self.tree_focus, cx);
     }
 
     /// Arrow keys: move the cursor, or open and close folders (see `nav::tree_move`).
@@ -1742,16 +1794,16 @@ impl Zyplus {
                     }
                     self.scroll_tree_to(index);
                     self.refocus_editor = false;
-                    window.focus(&self.tree_focus);
+                    window.focus(&self.tree_focus, cx);
                 } else {
-                    self.tree_focus_index(&rows, index, window);
+                    self.tree_focus_index(&rows, index, window, cx);
                 }
             }
             nav::TreeMove::Expand(index) | nav::TreeMove::Collapse(index) => {
                 let id = rows[index].id.clone();
                 self.toggle_folder(&id, cx);
                 self.refocus_editor = false;
-                window.focus(&self.tree_focus);
+                window.focus(&self.tree_focus, cx);
             }
         }
         cx.notify();
@@ -1935,7 +1987,7 @@ impl Zyplus {
                     .iter()
                     .position(|row| row.name.to_lowercase().starts_with(&term))
                 {
-                    self.tree_focus_index(&rows, index, window);
+                    self.tree_focus_index(&rows, index, window, cx);
                     cx.notify();
                 }
             }
@@ -1995,14 +2047,14 @@ impl Zyplus {
 
     fn tree_first(&mut self, _: &TreeFirst, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.tree_rows();
-        self.tree_focus_index(&rows, 0, window);
+        self.tree_focus_index(&rows, 0, window, cx);
         cx.notify();
     }
 
     fn tree_last(&mut self, _: &TreeLast, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.tree_rows();
         if let Some(last) = rows.len().checked_sub(1) {
-            self.tree_focus_index(&rows, last, window);
+            self.tree_focus_index(&rows, last, window, cx);
         }
         cx.notify();
     }
@@ -2019,7 +2071,7 @@ impl Zyplus {
             .and_then(|id| rows.iter().position(|row| row.id == id))
             .unwrap_or(0);
         let target = nav::page_target(current, start, stop, rows.len(), up);
-        self.tree_focus_index(&rows, target, window);
+        self.tree_focus_index(&rows, target, window, cx);
         cx.notify();
     }
 
@@ -2075,7 +2127,7 @@ impl Zyplus {
         };
         if step != 0.0 {
             let offset = self.tree_scroll.offset();
-            let max = f32::from(self.tree_scroll.max_offset().height);
+            let max = f32::from(self.tree_scroll.max_offset().y);
             let y = (f32::from(offset.y) + step).clamp(-max, 0.0);
             self.tree_scroll.set_offset(gpui::point(offset.x, px(y)));
         }
@@ -2618,7 +2670,7 @@ impl Zyplus {
         self.find.as_mut().unwrap().dirty = true;
         self.refresh_find(cx);
         let handle = self.find.as_ref().unwrap().query.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
         cx.notify();
     }
 
@@ -3400,29 +3452,152 @@ impl Zyplus {
         cx.notify();
     }
 
-    fn apply_glass(&mut self, glass: bool, cx: &mut Context<Self>) {
-        if self.glass == glass {
+    /// A slider, its percentage and a reset button, for one settings row.
+    fn slider_control(
+        &self,
+        theme: &Theme,
+        slider: Slider,
+        percent: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, reset_id, track, frac) = match slider {
+            Slider::GlassOpacity => (
+                "glass-opacity-slider",
+                "glass-opacity-reset",
+                self.opacity_track.clone(),
+                (self.glass_opacity - theme::GLASS_OPACITY_MIN)
+                    / (theme::GLASS_OPACITY_MAX - theme::GLASS_OPACITY_MIN),
+            ),
+            Slider::TextSize => (
+                "text-size-slider",
+                "text-size-reset",
+                self.zoom_track.clone(),
+                (self.editor_zoom - rich_editor::ZOOM_MIN)
+                    / (rich_editor::ZOOM_MAX - rich_editor::ZOOM_MIN),
+            ),
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(slider_track(theme, id, frac, track).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.slider_drag = Some(slider);
+                    this.drag_slider(slider, event.position.x, cx);
+                }),
+            ))
+            .child(
+                div()
+                    .w(px(40.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child(percent),
+            )
+            .child(
+                secondary_button(theme, reset_id, "Reset").on_click(cx.listener(
+                    move |this, _, _, cx| match slider {
+                        Slider::GlassOpacity => {
+                            this.apply_glass_opacity(theme::GLASS_OPACITY_DEFAULT, cx)
+                        }
+                        Slider::TextSize => this.apply_editor_zoom(rich_editor::ZOOM_DEFAULT, cx),
+                    },
+                )),
+            )
+            .into_any_element()
+    }
+
+    fn apply_glass_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let opacity = theme::clamp_glass_opacity(opacity);
+        if (self.glass_opacity - opacity).abs() < f32::EPSILON {
             return;
         }
-        self.glass = glass;
-        let effective = self.effective_glass();
+        self.glass_opacity = opacity;
+        self.persist();
+        cx.notify();
+    }
+
+    /// Moves the dragged settings slider to the pointer at window x `x`.
+    fn drag_slider(&mut self, slider: Slider, x: Pixels, cx: &mut Context<Self>) {
+        let (track, min, max) = match slider {
+            Slider::GlassOpacity => (
+                &self.opacity_track,
+                theme::GLASS_OPACITY_MIN,
+                theme::GLASS_OPACITY_MAX,
+            ),
+            Slider::TextSize => (
+                &self.zoom_track,
+                rich_editor::ZOOM_MIN,
+                rich_editor::ZOOM_MAX,
+            ),
+        };
+        let bounds = track.get();
+        let value = slider_value(
+            f32::from(x),
+            f32::from(bounds.left()),
+            f32::from(bounds.size.width),
+            min,
+            max,
+        );
+        match slider {
+            Slider::GlassOpacity => self.apply_glass_opacity((value * 100.0).round() / 100.0, cx),
+            // Text size moves in whole ZOOM_STEP (10%) notches.
+            Slider::TextSize => self.apply_editor_zoom((value * 10.0).round() / 10.0, cx),
+        }
+    }
+
+    fn apply_editor_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let zoom = rich_editor::clamp_zoom(zoom);
+        if (self.editor_zoom - zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.editor_zoom = zoom;
         for tab in &self.tabs {
             if let Some(rich) = &tab.rich {
-                rich.update(cx, |editor, cx| editor.set_glass(effective, cx));
+                rich.update(cx, |editor, cx| editor.set_zoom(zoom, cx));
             }
             match &tab.view {
-                TabView::Text(editor) => {
-                    editor.update(cx, |editor, cx| editor.set_glass(effective, cx))
-                }
-                TabView::Csv(view) => view.update(cx, |view, cx| view.set_glass(effective, cx)),
-                TabView::Json(view) => view.update(cx, |view, cx| view.set_glass(effective, cx)),
+                TabView::Text(editor) => editor.update(cx, |editor, cx| editor.set_zoom(zoom, cx)),
+                TabView::Csv(view) => view
+                    .read(cx)
+                    .text_editor()
+                    .update(cx, |editor, cx| editor.set_zoom(zoom, cx)),
+                TabView::Json(view) => view
+                    .read(cx)
+                    .text_editor()
+                    .update(cx, |editor, cx| editor.set_zoom(zoom, cx)),
             }
         }
         self.persist();
         cx.notify();
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn editor_zoom(&self) -> f32 {
+        self.editor_zoom
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn set_editor_zoom_for_test(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.apply_editor_zoom(zoom, cx);
+    }
+
     // ---- actions -------------------------------------------------------
+
+    fn zoom_in_action(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        let next = rich_editor::step_zoom(self.editor_zoom, rich_editor::ZOOM_STEP);
+        self.apply_editor_zoom(next, cx);
+    }
+
+    fn zoom_out_action(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        let next = rich_editor::step_zoom(self.editor_zoom, -rich_editor::ZOOM_STEP);
+        self.apply_editor_zoom(next, cx);
+    }
+
+    fn zoom_reset_action(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_editor_zoom(rich_editor::ZOOM_DEFAULT, cx);
+    }
 
     fn save_action(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
         self.save_active(cx);
@@ -3986,7 +4161,7 @@ impl Zyplus {
                     cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                         // Rows stop this event themselves, so it is the empty area here.
                         this.refocus_editor = false;
-                        window.focus(&this.tree_focus);
+                        window.focus(&this.tree_focus, cx);
                         let items = this.tree_area_menu();
                         this.open_menu(
                             f32::from(event.position.x),
@@ -4121,11 +4296,11 @@ impl Zyplus {
                             )
                         })
                         .on_mouse_down(MouseButton::Left, {
-                            cx.listener(move |this, _: &gpui::MouseDownEvent, window, _| {
+                            cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
                                 // Selecting happens on click, so pressing a selected row
                                 // to drag keeps the whole selection.
                                 this.refocus_editor = false;
-                                window.focus(&this.tree_focus);
+                                window.focus(&this.tree_focus, cx);
                             })
                         })
                         .on_click(
@@ -4134,10 +4309,12 @@ impl Zyplus {
                                 cx.stop_propagation();
                                 let modifiers = match event {
                                     gpui::ClickEvent::Mouse(mouse) => mouse.down.modifiers,
-                                    gpui::ClickEvent::Keyboard(_) => gpui::Modifiers::default(),
+                                    gpui::ClickEvent::Keyboard(_) | gpui::ClickEvent::Touch(_) => {
+                                        gpui::Modifiers::default()
+                                    }
                                 };
                                 this.refocus_editor = false;
-                                if !this.click_row(&row_id, &modifiers) {
+                                if !this.click_row(&row_id, &modifiers, cx) {
                                     cx.notify();
                                     return;
                                 }
@@ -4164,7 +4341,7 @@ impl Zyplus {
                                 // Stops the empty-area menu from opening over this one.
                                 cx.stop_propagation();
                                 this.refocus_editor = false;
-                                window.focus(&this.tree_focus);
+                                window.focus(&this.tree_focus, cx);
                                 if this.sel.contains(&menu_path) {
                                     this.sel.set_focus(&menu_path);
                                 } else {
@@ -5464,7 +5641,7 @@ impl Zyplus {
             .child(settings_nav_item(
                 theme,
                 cx,
-                "Theme",
+                "Appearance",
                 "paint-board",
                 SettingsSection::Appearance,
                 section == SettingsSection::Appearance,
@@ -5614,45 +5791,61 @@ impl Zyplus {
                         _ => groups.push((option.group, vec![card])),
                     }
                 }
-                let mut body =
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .p_4()
-                        .child(settings_heading(theme, "Appearance"))
-                        .child(
-                            div().pb_3().border_b_1().border_color(theme.border).child(
-                                settings_row(
-                                    theme,
-                                    "Glass",
-                                    Some(glass_toggle_description(platform::Os::current()).into()),
-                                    Some(
-                                        toggle_switch(theme, "glass-toggle", self.glass)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.apply_glass(!this.glass, cx);
-                                            }))
-                                            .into_any_element(),
-                                    ),
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p_4()
+                    .child(settings_heading(theme, "Appearance"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .pb_3()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(settings_row(
+                                theme,
+                                "Text size",
+                                Some(
+                                    "Size of the text in the editor. Also Cmd/Ctrl + and -.".into(),
                                 ),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.fg)
-                                        .child("Theme"),
-                                )
-                                .child(div().text_size(px(11.0)).text_color(theme.muted).child(
-                                    "Choose a colour palette. System follows your OS appearance.",
+                                Some(self.slider_control(
+                                    theme,
+                                    Slider::TextSize,
+                                    format!("{}%", (self.editor_zoom * 100.0).round()),
+                                    cx,
                                 )),
-                        );
+                            ))
+                            .child(settings_row(
+                                theme,
+                                "Glass opacity",
+                                Some(glass_description(platform::Os::current()).into()),
+                                Some(self.slider_control(
+                                    theme,
+                                    Slider::GlassOpacity,
+                                    format!("{}%", (self.glass_opacity * 100.0).round()),
+                                    cx,
+                                )),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .child("Theme"),
+                            )
+                            .child(div().text_size(px(11.0)).text_color(theme.muted).child(
+                                "Choose a colour palette. System follows your OS appearance.",
+                            )),
+                    );
                 for (group, cards) in groups {
                     let mut grid = div().flex().flex_col().gap_2().child(
                         div()
@@ -5686,7 +5879,20 @@ impl Zyplus {
                     }
                     body = body.child(grid);
                 }
-                body
+                body.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    if let Some(slider) = this.slider_drag {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            this.drag_slider(slider, event.position.x, cx);
+                        } else {
+                            // The button was released outside the page.
+                            this.slider_drag = None;
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.slider_drag = None),
+                )
             }
             SettingsSection::Shortcuts => {
                 let groups =
@@ -6148,6 +6354,7 @@ fn theme_card(
         offset: gpui::point(px(0.0), px(0.0)),
         blur_radius: px(0.0),
         spread_radius: px(1.0),
+        inset: false,
     };
     div()
         .id(SharedString::from(format!("theme-{id}")))
@@ -6315,6 +6522,71 @@ fn settings_row(
                 })),
         )
         .children(control)
+}
+
+/// Where a pointer at window x `x` lands on a slider track starting at `left`
+/// and `width` wide, as a value in `min..=max`.
+fn slider_value(x: f32, left: f32, width: f32, min: f32, max: f32) -> f32 {
+    if width <= 0.0 {
+        return min;
+    }
+    min + ((x - left) / width).clamp(0.0, 1.0) * (max - min)
+}
+
+/// A horizontal slider: a track, the filled part up to `frac` (0..=1) and a
+/// thumb. The track's painted bounds go into `bounds` so a drag can map the
+/// pointer to a value; mouse handling is added by the caller.
+fn slider_track(
+    theme: &Theme,
+    id: &'static str,
+    frac: f32,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+) -> Stateful<Div> {
+    const W: f32 = 160.0;
+    const THUMB: f32 = 14.0;
+    let x = frac.clamp(0.0, 1.0) * W;
+    div()
+        .id(id)
+        .relative()
+        .w(px(W))
+        .h(px(20.0))
+        .cursor_pointer()
+        .child(
+            canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(8.0))
+                .left_0()
+                .w_full()
+                .h(px(4.0))
+                .rounded_full()
+                .bg(theme.border),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(8.0))
+                .left_0()
+                .w(px(x))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(theme.accent),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px((20.0 - THUMB) / 2.0))
+                .left(px(x - THUMB / 2.0))
+                .size(px(THUMB))
+                .rounded_full()
+                .bg(rgb(0xffffff))
+                .border_1()
+                .border_color(theme.border),
+        )
 }
 
 fn toggle_switch(theme: &Theme, id: &'static str, on: bool) -> Stateful<Div> {
@@ -6618,7 +6890,7 @@ impl Zyplus {
         }
         if std::mem::take(&mut self.focus_fullscreen) {
             if let Some(viewer) = &self.fullscreen {
-                window.focus(&viewer.focus);
+                window.focus(&viewer.focus, cx);
             }
         }
         let native_glass = native_glass::supported();
@@ -6799,6 +7071,9 @@ impl Zyplus {
                 .on_action(cx.listener(Self::close_overlay_action))
                 .on_action(cx.listener(Self::toggle_sidebar_action))
                 .on_action(cx.listener(Self::toggle_mode_action))
+                .on_action(cx.listener(Self::zoom_in_action))
+                .on_action(cx.listener(Self::zoom_out_action))
+                .on_action(cx.listener(Self::zoom_reset_action))
                 .on_action(cx.listener(Self::open_file_action))
                 .on_action(cx.listener(Self::open_folder_action))
                 .on_action(cx.listener(Self::find_action))
@@ -6939,9 +7214,15 @@ fn main_window_options(cx: &App) -> WindowOptions {
 }
 
 /// Opens the main window. `paths` open as tabs, which also skips the welcome
-/// screen. Closing the window with unsaved edits asks first.
-fn open_main_window(paths: Vec<String>, cx: &mut App) -> Option<gpui::WindowHandle<Zyplus>> {
-    cx.open_window(main_window_options(cx), |window, cx| {
+/// screen. Closing the window with unsaved edits asks first. Opening is
+/// asynchronous in gpui 0.3, so `then` gets the handle (or `None` on failure)
+/// once the window exists.
+fn open_main_window(
+    paths: Vec<String>,
+    cx: &mut App,
+    then: impl FnOnce(Option<gpui::WindowHandle<Zyplus>>, &mut App) + 'static,
+) {
+    let opening = cx.open_window(main_window_options(cx), |window, cx| {
         let view = cx.new(Zyplus::new);
         // Re-render when the OS theme or Wayland decoration mode changes.
         window
@@ -6957,8 +7238,15 @@ fn open_main_window(paths: Vec<String>, cx: &mut App) -> Option<gpui::WindowHand
                 .unwrap_or(true)
         });
         view
+    });
+    cx.spawn(async move |cx| {
+        let handle = opening.await;
+        if let Err(err) = &handle {
+            eprintln!("zyplus: could not open the main window: {err}");
+        }
+        cx.update(|cx| then(handle.ok(), cx));
     })
-    .ok()
+    .detach();
 }
 
 /// Opens paths in the main window, or a new one if it was closed. An empty
@@ -6972,9 +7260,8 @@ fn open_external(paths: Vec<String>, cx: &mut App) {
             });
         }
         None => {
-            if open_main_window(paths, cx).is_none() {
-                eprintln!("zyplus: could not open a window");
-            }
+            open_main_window(paths, cx, |_, cx| cx.activate(true));
+            return;
         }
     }
     cx.activate(true);
@@ -7038,6 +7325,7 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::separator(),
                 gpui::MenuItem::action("Quit Zyplus", Quit),
             ],
+            disabled: false,
         },
         gpui::Menu {
             name: "File".into(),
@@ -7053,6 +7341,7 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::separator(),
                 gpui::MenuItem::action("Close Tab", CloseTab),
             ],
+            disabled: false,
         },
         gpui::Menu {
             name: "Edit".into(),
@@ -7063,19 +7352,30 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::action("Cut", editor::Cut),
                 gpui::MenuItem::action("Copy", editor::Copy),
                 gpui::MenuItem::action("Paste", editor::Paste),
+                gpui::MenuItem::action("Paste as Plain Text", editor::PastePlain),
                 gpui::MenuItem::separator(),
                 gpui::MenuItem::action("Select All", editor::SelectAll),
                 gpui::MenuItem::separator(),
                 gpui::MenuItem::action("Find", Find),
                 gpui::MenuItem::action("Replace", Replace),
             ],
+            disabled: false,
         },
         gpui::Menu {
             name: "View".into(),
             items: vec![
                 gpui::MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 gpui::MenuItem::action("Toggle Rich / Plain", ToggleMode),
+                gpui::MenuItem::separator(),
+                gpui::MenuItem::action("Zoom In", ZoomIn),
+                gpui::MenuItem::action("Zoom Out", ZoomOut),
+                gpui::MenuItem::action("Actual Size", ZoomReset),
+                gpui::MenuItem::action("Fold Section", rich_editor::Fold),
+                gpui::MenuItem::action("Unfold Section", rich_editor::Unfold),
+                gpui::MenuItem::action("Fold All", rich_editor::FoldAll),
+                gpui::MenuItem::action("Unfold All", rich_editor::UnfoldAll),
             ],
+            disabled: false,
         },
         gpui::Menu {
             name: "Window".into(),
@@ -7083,6 +7383,7 @@ fn app_menus() -> Vec<gpui::Menu> {
                 gpui::MenuItem::action("Minimize", Minimize),
                 gpui::MenuItem::action("Zoom", Zoom),
             ],
+            disabled: false,
         },
     ]
 }
@@ -7152,7 +7453,7 @@ fn main() {
     // Double-click and "Open With" on macOS. These callbacks run before
     // `run` starts and have no App, so URLs are queued for the poll loop.
     let (url_tx, url_rx) = std::sync::mpsc::channel::<Vec<String>>();
-    let app = Application::new().with_assets(app_icon::Assets);
+    let app = gpui_platform::application().with_assets(app_icon::Assets);
     app.on_open_urls(move |urls| {
         let _ = url_tx.send(os::urls_to_paths(&urls));
         os::wake();
@@ -7160,7 +7461,8 @@ fn main() {
     // Clicking the Dock icon with no window open brings one back.
     app.on_reopen(|cx| {
         if zyplus_window(cx).is_none() {
-            open_main_window(Vec::new(), cx);
+            open_main_window(Vec::new(), cx, |_, cx| cx.activate(true));
+            return;
         }
         cx.activate(true);
     });
@@ -7190,7 +7492,7 @@ fn main() {
 
         // Other platforms quit with their last window. macOS keeps the app
         // running, as its apps do.
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if window_chrome::should_quit_when_all_windows_closed(platform::Os::current())
                 && cx.windows().is_empty()
             {
@@ -7200,14 +7502,16 @@ fn main() {
         })
         .detach();
 
-        #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-        let Some(main_window) = open_main_window(startup_files, cx) else {
-            eprintln!("zyplus: could not open the main window");
-            cx.quit();
-            return;
-        };
-        #[cfg(debug_assertions)]
-        test_script::spawn(main_window, cx);
+        open_main_window(startup_files, cx, |main_window, cx| {
+            let Some(main_window) = main_window else {
+                cx.quit();
+                return;
+            };
+            #[cfg(debug_assertions)]
+            test_script::spawn(main_window, cx);
+            #[cfg(not(debug_assertions))]
+            let _ = main_window;
+        });
 
         // Drains files from later launches and from the OS. `primary` is moved
         // in so the single-instance socket lives as long as this task does. The
@@ -7224,9 +7528,7 @@ fn main() {
                 batches.push(batch);
             }
             for batch in batches {
-                if cx.update(|cx| open_external(batch, cx)).is_err() {
-                    return;
-                }
+                cx.update(|cx| open_external(batch, cx));
             }
             if futures::StreamExt::next(&mut wake_rx).await.is_none() {
                 return;
@@ -7617,56 +7919,36 @@ mod window_chrome_integration_tests {
     }
 
     #[test]
-    fn initial_theme_and_glass_defaults_on_migrates_legacy_glass_and_preserves_valid_values() {
-        // Fresh install: system + glass on.
-        assert_eq!(initial_theme_and_glass(None, None), ("system".into(), true));
-        // Empty / unknown theme falls back to system, keeping stored glass preference.
-        assert_eq!(
-            initial_theme_and_glass(Some(""), None),
-            ("system".into(), true)
-        );
-        assert_eq!(
-            initial_theme_and_glass(Some("unknown-theme"), Some(false)),
-            ("system".into(), false)
-        );
-        // Valid stored themes keep their id and glass toggle (defaulting to on when absent).
-        assert_eq!(
-            initial_theme_and_glass(Some("system"), Some(false)),
-            ("system".into(), false)
-        );
-        assert_eq!(
-            initial_theme_and_glass(Some("dark"), None),
-            ("dark".into(), true)
-        );
-        assert_eq!(
-            initial_theme_and_glass(Some("mocha"), Some(true)),
-            ("mocha".into(), true)
-        );
-        assert_eq!(
-            initial_theme_and_glass(Some("mocha"), Some(false)),
-            ("mocha".into(), false)
-        );
-        // Legacy "glass" theme id migrates to "system" with glass enabled.
-        assert_eq!(
-            initial_theme_and_glass(Some("glass"), None),
-            ("system".into(), true)
-        );
-        assert_eq!(
-            initial_theme_and_glass(Some("glass"), Some(true)),
-            ("system".into(), true)
-        );
-        assert_eq!(
-            initial_theme_and_glass(Some("glass"), Some(false)),
-            ("system".into(), true)
-        );
+    fn initial_theme_defaults_to_system_migrates_legacy_glass_and_keeps_valid_ids() {
+        assert_eq!(initial_theme(None), "system");
+        assert_eq!(initial_theme(Some("")), "system");
+        assert_eq!(initial_theme(Some("unknown-theme")), "system");
+        // The legacy "glass" theme id is now the always-on glass setting.
+        assert_eq!(initial_theme(Some("glass")), "system");
+        assert_eq!(initial_theme(Some("system")), "system");
+        assert_eq!(initial_theme(Some("dark")), "dark");
+        assert_eq!(initial_theme(Some("mocha")), "mocha");
     }
 
     #[test]
-    fn glass_toggle_description_names_platform_blur_mechanism() {
-        assert!(glass_toggle_description(platform::Os::Mac)
+    fn slider_value_maps_pointer_to_range_and_clamps() {
+        // Track from x=100, 200 wide, value range 0.5..=1.5.
+        assert_eq!(slider_value(100.0, 100.0, 200.0, 0.5, 1.5), 0.5);
+        assert_eq!(slider_value(200.0, 100.0, 200.0, 0.5, 1.5), 1.0);
+        assert_eq!(slider_value(300.0, 100.0, 200.0, 0.5, 1.5), 1.5);
+        // Outside the track clamps to the ends.
+        assert_eq!(slider_value(-50.0, 100.0, 200.0, 0.5, 1.5), 0.5);
+        assert_eq!(slider_value(900.0, 100.0, 200.0, 0.5, 1.5), 1.5);
+        // A track that was never painted gives the minimum.
+        assert_eq!(slider_value(150.0, 0.0, 0.0, 0.5, 1.5), 0.5);
+    }
+
+    #[test]
+    fn glass_description_names_platform_blur_mechanism() {
+        assert!(glass_description(platform::Os::Mac)
             .contains("Liquid Glass on macOS 26+, vibrancy blur on older macOS"));
-        assert!(glass_toggle_description(platform::Os::Windows).contains("Acrylic"));
-        let linux = glass_toggle_description(platform::Os::Linux);
+        assert!(glass_description(platform::Os::Windows).contains("Acrylic"));
+        let linux = glass_description(platform::Os::Linux);
         assert!(linux.contains("compositor blur"));
         assert!(linux.contains("KDE blur protocol"));
         assert!(linux.contains("opaque on X11"));

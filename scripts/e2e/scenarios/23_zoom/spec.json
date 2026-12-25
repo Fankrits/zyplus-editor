@@ -1,0 +1,48 @@
+{
+  "description": "Editor font zoom scales rich and plain editors via zoom command and cmd-=/-/0",
+  "fixtures": [
+    {"src": "sample.md", "dst": "sample.md"}
+  ],
+  "checks": [
+    {
+      "type": "state_equals",
+      "file": "s1_default.txt",
+      "expected": {"mode": "rich", "editor_zoom": "1.00"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s2_zoom_15.txt",
+      "expected": {"mode": "rich", "editor_zoom": "1.50"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s3_zoom_in.txt",
+      "expected": {"mode": "rich", "editor_zoom": "1.60"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s3b_zoom_plus.txt",
+      "expected": {"mode": "rich", "editor_zoom": "1.70"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s4_zoom_out.txt",
+      "expected": {"mode": "rich", "editor_zoom": "1.60"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s5_reset.txt",
+      "expected": {"mode": "rich", "editor_zoom": "1.00"}
+    },
+    {
+      "type": "state_equals",
+      "file": "s6_plain.txt",
+      "expected": {"mode": "plain", "editor_zoom": "1.10"}
+    },
+    {
+      "type": "json_valid",
+      "path": "{app_data}/Zyplus-session/session.json",
+      "expected_keys": ["editor_zoom"]
+    }
+  ]
+}

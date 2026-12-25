@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use gpui::{
     canvas, px, Bounds, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    ScrollDelta, ScrollWheelEvent, WindowControlArea,
+    ScrollDelta, ScrollEvent, WindowControlArea,
 };
 
 use super::*;
@@ -281,7 +281,7 @@ impl Zyplus {
         cx.notify();
     }
 
-    pub(crate) fn fs_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    pub(crate) fn fs_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let Some(viewer) = self.fullscreen.as_mut() else {
             return;
         };
@@ -291,7 +291,7 @@ impl Zyplus {
                 viewer.view.zoom_at(px_, py_, WHEEL_STEP.powf(lines.y));
             }
             ScrollDelta::Pixels(delta) => {
-                if event.modifiers.secondary() || event.modifiers.control {
+                if event.modifiers.secondary(cx) || event.modifiers.control {
                     let factor = 2f32.powf(f32::from(delta.y) / SCROLL_ZOOM_PX);
                     viewer.view.zoom_at(px_, py_, factor);
                 } else {
@@ -474,7 +474,7 @@ impl Zyplus {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| this.fs_mouse_down(event, cx)),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| this.fs_wheel(event, cx)))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| this.fs_wheel(event, cx)))
             .child(
                 canvas(
                     |_, _, _| (),

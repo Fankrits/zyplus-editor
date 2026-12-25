@@ -1,0 +1,5 @@
+# gpui 0.3 compiles its Metal shaders at build time, which needs Xcode's Metal
+# Toolchain (`xcodebuild -downloadComponent MetalToolchain`), not just the Command
+# Line Tools. An already-set DEVELOPER_DIR (CI, other Xcode installs) wins.
+[env]
+DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"

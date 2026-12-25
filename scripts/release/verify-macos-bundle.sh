@@ -78,12 +78,12 @@ check_icns_valid() {
     echo "  sips failed on $icns: $sips_out" >&2
     return 1
   }
-  if ! printf '%s\n' "$sips_out" | grep -Eq '^[[:space:]]*format:[[:space:]]*icns[[:space:]]*$'; then
+  if ! grep -Eq '^[[:space:]]*format:[[:space:]]*icns[[:space:]]*$' <<<"$sips_out"; then
     echo "  sips did not report icns format: $sips_out" >&2
     return 1
   fi
   file_out="$(file -b "$icns" 2>&1)" || return 1
-  if ! printf '%s\n' "$file_out" | grep -qi 'icon'; then
+  if ! grep -qi 'icon' <<<"$file_out"; then
     echo "  file did not recognize $icns as an icon: $file_out" >&2
     return 1
   fi

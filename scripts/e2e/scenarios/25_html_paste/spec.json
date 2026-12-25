@@ -1,0 +1,41 @@
+{
+  "description": "HTML clipboard paste converts rich HTML to markdown in one undo step, falls back for span soup, and supports Cmd-Shift-V plain paste",
+  "uses_clipboard": true,
+  "fixtures": [
+    {"src": "empty.md", "dst": "rich.md"},
+    {"src": "article.html", "dst": "article.html"},
+    {"src": "vscode_spans.html", "dst": "vscode_spans.html"}
+  ],
+  "checks": [
+    {
+      "type": "file_equals",
+      "path": "{out}/after_article.txt",
+      "expected": "# Article Title\n\nHello **world** with [link](https://example.com).\n\n- First\n- Second"
+    },
+    {
+      "type": "file_equals",
+      "path": "{out}/after_undo.txt",
+      "expected": ""
+    },
+    {
+      "type": "file_equals",
+      "path": "{out}/after_spans.txt",
+      "expected": "fn main() {}"
+    },
+    {
+      "type": "file_equals",
+      "path": "{out}/after_plain_shortcut.txt",
+      "expected": "plain-via-shortcut"
+    },
+    {
+      "type": "file_contains",
+      "path": "{out}/after_code.txt",
+      "substr": "```rust\nplain inside code"
+    },
+    {
+      "type": "file_not_contains",
+      "path": "{out}/after_code.txt",
+      "substr": "# Article Title"
+    }
+  ]
+}
