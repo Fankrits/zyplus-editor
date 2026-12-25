@@ -66,7 +66,7 @@ check_icon_size() {
     return 1
   }
   info="$(file -b "$icon")"
-  if ! printf '%s\n' "$info" | grep -Fq "PNG image data, ${size} x ${size},"; then
+  if ! grep -Fq "PNG image data, ${size} x ${size}," <<<"$info"; then
     echo "  $icon: expected ${size} x ${size} PNG, got: $info" >&2
     return 1
   fi
@@ -97,11 +97,11 @@ validate_metainfo() {
     return 0
   fi
   # Treat warnings/infos/pedantic as non-fatal; fail on errors or hard failures.
-  if printf '%s\n' "$out" | grep -Eq '^[[:space:]]*E:|[[:space:]]errors:[[:space:]]*[1-9]'; then
+  if grep -Eq '^[[:space:]]*E:|[[:space:]]errors:[[:space:]]*[1-9]' <<<"$out"; then
     printf '%s\n' "$out" >&2
     return 1
   fi
-  if printf '%s\n' "$out" | grep -Eq '^[[:space:]]*[WIP]:'; then
+  if grep -Eq '^[[:space:]]*[WIP]:' <<<"$out"; then
     printf '%s\n' "$out" >&2
     return 0
   fi
@@ -165,7 +165,7 @@ check_diricon_resolves() {
     return 1
   }
   info="$(file -Lb "$diricon")"
-  if ! printf '%s\n' "$info" | grep -Fq 'PNG image data'; then
+  if ! grep -Fq 'PNG image data' <<<"$info"; then
     echo "  .DirIcon does not resolve to a PNG: $info" >&2
     return 1
   fi
